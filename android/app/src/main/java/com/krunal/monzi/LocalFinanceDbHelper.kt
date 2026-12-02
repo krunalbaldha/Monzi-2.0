@@ -483,41 +483,53 @@ class LocalFinanceDbHelper private constructor(context: Context) {
     @Synchronized
     fun applySmsToLocalAccount(parsed: ParsedSms, userId: String): AccountEntity {
         val db = writableDatabase
-        val existing = getAccounts().firstOrNull {
-            it.bankName.equals(parsed.bankName, ignoreCase = true) &&
-                it.accountNumberMask.equals(parsed.accountMask, ignoreCase = true)
+        val cleanMask = parsed.accountMask.ifBlank { "XX0000" }.trim().uppercase(Locale.US)
+        val last4 = cleanMask.replace(Regex("[^A-Z0-9]"), "").takeLast(4)
+        val existing = getAccounts().firstOrNull { acc ->
+            acc.bankName.equals(parsed.bankName, ignoreCase = true) && (
+                acc.accountNumberMask.equals(cleanMask, ignoreCase = true) ||
+                    (last4.length == 4 && last4 != "0000" && acc.accountNumberMask.replace(Regex("[^A-Z0-9]"), "").takeLast(4).equals(last4, ignoreCase = true))
+                )
         }
         val isCreditCard = parsed.isCardTransaction ||
             parsed.transactionType == "CC_PURCHASE" ||
             existing?.accountType == "CREDIT_CARD" ||
-            Regex("credit card|card ending", RegexOption.IGNORE_CASE)
-                .containsMatchIn("${parsed.bankName} ${parsed.merchant.orEmpty()}")
+            (parsed.transactionType != "CC_BILL_PAYMENT" && Regex("credit card|card ending", RegexOption.IGNORE_CASE)
+                .containsMatchIn("${parsed.bankName} ${parsed.merchant.orEmpty()}"))
 
         val balanceSource = if (parsed.parsedAvailableBalance != null) "BANK_REPORTED" else "CALCULATED"
+        val isPlaceholder = cleanMask == "XX0000" || last4 == "0000"
 
         if (existing != null) {
             val lastMs = BankSmsParser.parseIsoToMillis(existing.lastSyncedAtIso)
-            val shouldUpdate = existing.lastSyncedAtIso.isNullOrBlank() || parsed.transactionDateMs >= lastMs
-            if (shouldUpdate) {
-                val nextBal = if (isCreditCard) {
+            val isChronologicallyLaterOrEqual = existing.lastSyncedAtIso.isNullOrBlank() || parsed.transactionDateMs >= lastMs
+            // Always update CALCULATED balance even for late historical SMS (Scenario 20);
+            // if BANK_REPORTED anchor exists, recalculate via ReconciliationEngine / keep snapshot intact until recalculation.
+            val nextBal = when {
+                isCreditCard -> {
                     if (parsed.direction == "DEBIT") MoneyMath.add(existing.currentBalance, parsed.amount)
                     else maxOf(0.0, MoneyMath.subtract(existing.currentBalance, parsed.amount))
-                } else {
+                }
+                isChronologicallyLaterOrEqual -> {
                     parsed.parsedAvailableBalance
                         ?: if (parsed.direction == "CREDIT") MoneyMath.add(existing.currentBalance, parsed.amount)
                         else MoneyMath.subtract(existing.currentBalance, parsed.amount)
                 }
-                val updated = existing.copy(
-                    currentBalance = MoneyMath.round2(nextBal),
-                    availableBalance = parsed.parsedAvailableBalance ?: existing.availableBalance,
-                    balanceSource = balanceSource,
-                    lastSyncedAtIso = parsed.transactionDateIso,
-                    updatedAtMs = System.currentTimeMillis()
-                )
-                insertAccountInternal(db, updated)
-                return updated
+                existing.balanceSource != "BANK_REPORTED" -> {
+                    if (parsed.direction == "CREDIT") MoneyMath.add(existing.currentBalance, parsed.amount)
+                    else MoneyMath.subtract(existing.currentBalance, parsed.amount)
+                }
+                else -> existing.currentBalance
             }
-            return existing
+            val updated = existing.copy(
+                currentBalance = MoneyMath.round2(nextBal),
+                availableBalance = if (isChronologicallyLaterOrEqual) (parsed.parsedAvailableBalance ?: existing.availableBalance) else existing.availableBalance,
+                balanceSource = if (isChronologicallyLaterOrEqual && parsed.parsedAvailableBalance != null) "BANK_REPORTED" else existing.balanceSource,
+                lastSyncedAtIso = if (isChronologicallyLaterOrEqual) parsed.transactionDateIso else existing.lastSyncedAtIso,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            insertAccountInternal(db, updated)
+            return updated
         } else {
             val type = when {
                 isCreditCard -> "CREDIT_CARD"
@@ -535,17 +547,21 @@ class LocalFinanceDbHelper private constructor(context: Context) {
                 id = "local-acc-${UUID.randomUUID()}",
                 userId = userId,
                 bankName = parsed.bankName,
-                accountNumberMask = parsed.accountMask,
+                accountNumberMask = cleanMask,
                 accountType = type,
                 initialBalance = 0.0,
                 openingBalance = 0.0,
                 currentBalance = MoneyMath.round2(initBal),
                 availableBalance = parsed.parsedAvailableBalance,
                 balanceSource = balanceSource,
-                reconciliationStatus = if (parsed.parsedAvailableBalance != null && type != "CREDIT_CARD") {
-                    "BANK_SNAPSHOT_AVAILABLE"
-                } else "CALCULATED_ONLY",
-                accountStatus = "ACTIVE",
+                reconciliationStatus = when {
+                    isPlaceholder -> "NEEDS_ACCOUNT_MAPPING"
+                    parsed.parsedAvailableBalance != null && type != "CREDIT_CARD" -> "BANK_SNAPSHOT_AVAILABLE"
+                    else -> "CALCULATED_ONLY"
+                },
+                accountStatus = if (isPlaceholder) "NEEDS_ACCOUNT_MAPPING" else "ACTIVE",
+                mappingStatus = if (isPlaceholder) "NEEDS_ACCOUNT_MAPPING" else "MAPPED",
+                ledgerCompleteness = if (isPlaceholder) "UNMAPPED" else "COMPLETE",
                 lastSyncedAtIso = parsed.transactionDateIso,
                 pendingSync = true,
                 updatedAtMs = System.currentTimeMillis()
@@ -589,8 +605,8 @@ class LocalFinanceDbHelper private constructor(context: Context) {
 
         if (!parsed.referenceId.isNullOrBlank() && parsed.referenceId.trim().length >= 6) {
             db.query(
-                "SELECT local_id FROM $TABLE_LOCAL_TRANSACTIONS WHERE reference_id = ? AND amount = ? AND direction = ? AND deleted = 0 LIMIT 1",
-                arrayOf<Any>(parsed.referenceId.trim(), MoneyMath.round2(parsed.amount), parsed.direction)
+                "SELECT local_id FROM $TABLE_LOCAL_TRANSACTIONS WHERE reference_id = ? AND amount = ? AND direction = ? AND lower(bank_name) = lower(?) AND transaction_status <> 'FAILED' AND deleted = 0 LIMIT 1",
+                arrayOf<Any>(parsed.referenceId.trim(), MoneyMath.round2(parsed.amount), parsed.direction, parsed.bankName)
             ).use { c ->
                 if (c.moveToFirst()) return null
             }

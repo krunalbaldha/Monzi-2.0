@@ -21,8 +21,8 @@ android {
         applicationId = "com.krunal.monzi"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2.1.0-test.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -39,7 +39,7 @@ android {
             "SUPABASE_ANON_KEY",
             "\"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhneHJxbWt4eHlsZmpnb3Fqa3pwIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU1MjQzMTIsImV4cCI6MjExMTEwMDMxMn0.oe1FbL4D6IzvsW92xtoaKONUVrYqWlozK7coMhsG-UM\""
         )
-        buildConfigField("String", "APP_VERSION", "\"1.0\"")
+        buildConfigField("String", "APP_VERSION", "\"2.1.0-test.1\"")
     }
 
     signingConfigs {

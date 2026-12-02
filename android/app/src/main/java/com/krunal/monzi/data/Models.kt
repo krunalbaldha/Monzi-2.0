@@ -39,7 +39,10 @@ data class AccountEntity(
     val accountStatus: String = "ACTIVE",
     val lastSyncedAtIso: String? = null,
     val pendingSync: Boolean = false,
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val openingBalanceDateMs: Long? = null,
+    val ledgerCompleteness: String = "COMPLETE",
+    val mappingStatus: String = "MAPPED"
 )
 
 data class CategoryEntity(
@@ -90,7 +93,9 @@ data class TransactionEntity(
     // Resolved display fields
     val categoryName: String? = null,
     val categoryColor: String? = null,
-    val accountDisplayName: String? = null
+    val accountDisplayName: String? = null,
+    val targetCardMask: String? = null,
+    val settlementTarget: String? = null
 )
 
 data class TransactionRuleEntity(

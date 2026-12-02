@@ -91,28 +91,35 @@ object BudgetAndCardEngine {
                     .map { it.amount }
             )
 
-            val totalDueRemaining = latestStatement?.let {
-                maxOf(0.0, MoneyMath.subtract(it.totalDue, it.paidAmount))
-            } ?: reconciled.calculatedBalance
+            // Support multiple cumulative payments against a statement (Audit #46, #50, Scenario 19)
+            val cumulativePaymentsSinceStmt = MoneyMath.sum(
+                cardPayments.filter { it.paymentDateMs >= stmtStartMs }.map { it.amount }
+            )
+            val effectiveStmtPaid = latestStatement?.let { maxOf(it.paidAmount, cumulativePaymentsSinceStmt) } ?: 0.0
+            val effectiveStatement = latestStatement?.copy(paidAmount = MoneyMath.round2(effectiveStmtPaid))
 
-            val stmtStatus = if (latestStatement != null) {
-                computeStatementStatus(latestStatement, nowMs)
+            val totalDueRemaining = effectiveStatement?.let {
+                maxOf(0.0, MoneyMath.subtract(it.totalDue, it.paidAmount))
+            } ?: reconciled.closingBalance
+
+            val stmtStatus = if (effectiveStatement != null) {
+                computeStatementStatus(effectiveStatement, nowMs)
             } else {
-                if (reconciled.calculatedBalance > 0.0) "UPCOMING" else "PAID"
+                if (reconciled.closingBalance > 0.0) "UPCOMING" else "PAID"
             }
 
             CreditCardSummary(
                 card = card,
-                outstandingAmount = reconciled.calculatedBalance,
+                outstandingAmount = reconciled.closingBalance,
                 creditLimit = reconciled.creditLimit,
                 availableCredit = reconciled.availableCredit,
                 utilizationPercent = reconciled.utilizationPercent,
                 unbilledSpend = MoneyMath.round2(unbilledSpend),
-                latestStatement = latestStatement,
+                latestStatement = effectiveStatement,
                 statementStatus = stmtStatus,
                 totalDueRemaining = MoneyMath.round2(totalDueRemaining),
-                minimumDue = latestStatement?.minimumDue ?: 0.0,
-                dueDateMs = latestStatement?.dueDateMs,
+                minimumDue = effectiveStatement?.minimumDue ?: 0.0,
+                dueDateMs = effectiveStatement?.dueDateMs,
                 cardTransactions = cardTxns,
                 payments = cardPayments
             )
@@ -121,13 +128,14 @@ object BudgetAndCardEngine {
 
     fun computeStatementStatus(stmt: CreditCardStatementEntity, nowMs: Long = System.currentTimeMillis()): String {
         val remaining = MoneyMath.subtract(stmt.totalDue, stmt.paidAmount)
+        val dueEndOfDayMs = stmt.dueDateMs?.let { IstTime.endOfDayMillis(it) }
         return when {
             stmt.totalDue <= 0.0 || remaining <= 0.01 -> "PAID"
             stmt.paidAmount > 0.01 && remaining > 0.01 -> {
-                if (stmt.dueDateMs != null && nowMs > stmt.dueDateMs) "OVERDUE" else "PARTIALLY_PAID"
+                if (dueEndOfDayMs != null && nowMs > dueEndOfDayMs) "OVERDUE" else "PARTIALLY_PAID"
             }
-            stmt.dueDateMs != null && nowMs > stmt.dueDateMs -> "OVERDUE"
-            stmt.dueDateMs != null && (stmt.dueDateMs - nowMs) <= 7L * 24L * 3600L * 1000L -> "DUE"
+            dueEndOfDayMs != null && nowMs > dueEndOfDayMs -> "OVERDUE"
+            dueEndOfDayMs != null && (dueEndOfDayMs - nowMs) <= 7L * 24L * 3600L * 1000L -> "DUE"
             else -> "UPCOMING"
         }
     }
@@ -178,13 +186,16 @@ object BudgetAndCardEngine {
         }
 
         val istCal = Calendar.getInstance(TimeZone.getTimeZone("Asia/Kolkata"), Locale.US).apply {
-            timeInMillis = nowMs
+            timeInMillis = monthStart
         }
         val currentMonthKey = IstTime.currentMonthKey(nowMs)
         val totalDaysInMonth = istCal.getActualMaximum(Calendar.DAY_OF_MONTH).coerceAtLeast(28)
-        val elapsedDays = if (monthKey == currentMonthKey) {
-            istCal.get(Calendar.DAY_OF_MONTH).coerceAtLeast(1)
-        } else totalDaysInMonth
+        val nowIstCal = IstTime.calendarAt(nowMs)
+        val elapsedDays = when {
+            monthKey == currentMonthKey -> nowIstCal.get(Calendar.DAY_OF_MONTH).coerceAtLeast(1)
+            monthKey < currentMonthKey -> totalDaysInMonth
+            else -> 1
+        }
 
         val existingAlertKeys = existingAlerts
             .filter { it.monthKey == monthKey }
@@ -207,13 +218,29 @@ object BudgetAndCardEngine {
             } else {
                 val byId = matchedRefundTotalsByCategory[budget.categoryId] ?: 0.0
                 val byName = budget.categoryName?.let { matchedRefundTotalsByCategory[it] } ?: 0.0
-                if (byId > 0.0) byId else byName
+                maxOf(byId, byName)
             }
             val netSpent = maxOf(0.0, MoneyMath.subtract(grossSpent, refundDeducted))
-            val remaining = MoneyMath.subtract(budget.monthlyLimit, netSpent)
-            val usagePct = MoneyMath.percentage(netSpent, budget.monthlyLimit)
             val dailyAvg = if (elapsedDays > 0) netSpent / elapsedDays else netSpent
             val projected = MoneyMath.round2(dailyAvg * totalDaysInMonth)
+
+            if (budget.monthlyLimit <= 0.0) {
+                return@map BudgetProgressSummary(
+                    budget = budget,
+                    monthKey = monthKey,
+                    grossSpent = MoneyMath.round2(grossSpent),
+                    refundedAmount = MoneyMath.round2(refundDeducted),
+                    netSpent = MoneyMath.round2(netSpent),
+                    monthlyLimit = 0.0,
+                    remainingAmount = 0.0,
+                    utilizationPercent = 0.0,
+                    projectedEndOfMonthSpend = projected,
+                    healthStatus = "UNCONFIGURED"
+                )
+            }
+
+            val remaining = MoneyMath.subtract(budget.monthlyLimit, netSpent)
+            val usagePct = MoneyMath.percentage(netSpent, budget.monthlyLimit)
 
             val health = when {
                 usagePct >= 100.0 -> "EXCEEDED"

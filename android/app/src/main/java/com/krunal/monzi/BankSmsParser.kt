@@ -34,7 +34,10 @@ data class ParsedSms(
     val isExcludedFromTotals: Boolean,
     val timestamp: Long,
     val confidenceScore: Double = 1.0,
-    val isCardTransaction: Boolean = false
+    val isCardTransaction: Boolean = false,
+    val targetCardMask: String? = null,
+    val isInvestment: Boolean = false,
+    val isLoan: Boolean = false
 )
 
 data class ParsedCreditCardStatement(
@@ -625,32 +628,70 @@ object BankSmsParser {
             Pattern.CASE_INSENSITIVE
         ).matcher(cleanBody).find()
 
-        val isCashback = Pattern.compile("\\b(cashback|reward credited|cashback received|reward points credited)\\b", Pattern.CASE_INSENSITIVE).matcher(cleanBody).find()
-        val isReversal = direction == "CREDIT" && REVERSAL_PATTERN.matcher(cleanBody).find()
+        val isCashback = direction == "CREDIT" && Pattern.compile("\\b(cashback|reward credited|cashback received|reward points credited)\\b", Pattern.CASE_INSENSITIVE).matcher(cleanBody).find()
+        val isReversal = direction == "CREDIT" && REVERSAL_PATTERN.matcher(cleanBody).find() && !isCashback
         val isRefund = direction == "CREDIT" && isRefundKeyword && !isCashback
-        val isCcPayment = Pattern.compile("credit card bill|card payment|cc payment|paid towards.*card", Pattern.CASE_INSENSITIVE).matcher(cleanBody).find()
-        val isInterest = direction == "CREDIT" && Pattern.compile("\\b(interest credited|int\\.pd|savings interest)\\b", Pattern.CASE_INSENSITIVE).matcher(cleanBody).find()
-        val isBankCharge = direction == "DEBIT" && Pattern.compile("\\b(service charge|annual fee|late fee|penalty|sms alert charge|maintenance fee|bank charge)\\b", Pattern.CASE_INSENSITIVE).matcher(cleanBody).find()
-        val isAtmWithdrawal = direction == "DEBIT" && paymentMode == "ATM"
-        val isCashDeposit = direction == "CREDIT" && Pattern.compile("\\b(cash deposit|deposited cash|cdm deposit)\\b", Pattern.CASE_INSENSITIVE).matcher(cleanBody).find()
+        val isCcPayment = Pattern.compile("\\b(credit card bill|credit card payment|card payment|cc payment|cc bill|paid towards.*card|payment towards.*credit card|cred\\.club|cred pay)\\b", Pattern.CASE_INSENSITIVE).matcher(cleanBody).find()
+
+        var targetCardMask: String? = null
+        if (isCcPayment) {
+            val tm = Pattern.compile(
+                "(?:credit\\s*card|card\\s*(?:no\\.?|ending|xx|x{2,4})|towards\\s+card)\\s*(?:no\\.?|ending\\s*(?:with|in)?|xx|\\*+)?\\s*([0-9]{4})",
+                Pattern.CASE_INSENSITIVE
+            ).matcher(cleanBody)
+            if (tm.find()) {
+                targetCardMask = "XX${tm.group(1)}"
+            } else if (Pattern.compile("credit\\s*card", Pattern.CASE_INSENSITIVE).matcher(cleanBody).find() && direction == "CREDIT" && accountMask != "XX0000") {
+                targetCardMask = accountMask
+            }
+        }
+
+        val isLoanDisbursal = direction == "CREDIT" && !isRefund && !isCashback && Pattern.compile(
+            "\\b(loan disbursed|loan amount.*credited|loan credited|personal loan|home loan|auto loan|gold loan|mudra loan|credit line.*disbursed|bajaj finserv.*disbursed)\\b",
+            Pattern.CASE_INSENSITIVE
+        ).matcher(cleanBody).find()
+
+        val isLoanRepayment = direction == "DEBIT" && !isCcPayment && Pattern.compile(
+            "\\b(emi\\b|loan emi|loan repayment|loan installment|home loan|personal loan|car loan|auto loan|bajaj finance)\\b",
+            Pattern.CASE_INSENSITIVE
+        ).matcher(cleanBody).find()
+
+        val isInvestment = direction == "DEBIT" && !isCcPayment && Pattern.compile(
+            "\\b(zerodha|groww|upstox|angel one|angel broking|kuvera|coin by zerodha|sip|mutual fund|amc|cams|kfintech|nse|bse|ppf|nps|sovereign gold|fd booked|fixed deposit|smallcase|icicidirect|hdfc securities|kotak securities)\\b",
+            Pattern.CASE_INSENSITIVE
+        ).matcher(cleanBody).find()
+
+        val isInterest = direction == "CREDIT" && !isRefund && !isCashback && Pattern.compile("\\b(interest credited|int\\.?\\s*pd|savings interest|quarterly interest|fd interest)\\b", Pattern.CASE_INSENSITIVE).matcher(cleanBody).find()
+        val isBankCharge = direction == "DEBIT" && !isCcPayment && Pattern.compile("\\b(service charge|annual fee|late fee|penalty|sms alert charge|sms charge|maintenance fee|maintenance charge|bank charge|cheque bounce charge|markup fee|convenience fee)\\b", Pattern.CASE_INSENSITIVE).matcher(cleanBody).find()
+        val isAtmWithdrawal = direction == "DEBIT" && !isCardTxn && (paymentMode == "ATM" || Pattern.compile("\\b(atm\\b|cash withdrawal|atm wdl|nfs.*wdl)\\b", Pattern.CASE_INSENSITIVE).matcher(cleanBody).find())
+        val isCashDeposit = direction == "CREDIT" && Pattern.compile("\\b(cash deposit|deposited cash|cash deposited|cdm deposit)\\b", Pattern.CASE_INSENSITIVE).matcher(cleanBody).find()
 
         val transactionType = when {
             isCcPayment -> "CC_BILL_PAYMENT"
             isSelfTransfer -> "TRANSFER"
+            isCashback -> "CASHBACK"
             isReversal -> "REVERSAL"
             isRefund -> "REFUND"
+            isLoanDisbursal -> "LOAN_DISBURSAL"
+            isLoanRepayment -> "LOAN_REPAYMENT"
+            isInvestment -> "INVESTMENT"
             isInterest -> "INTEREST"
-            isBankCharge -> "BANK_CHARGES"
-            isAtmWithdrawal -> "ATM_WITHDRAWAL"
             isCashDeposit -> "CASH_DEPOSIT"
+            isAtmWithdrawal -> "ATM_WITHDRAWAL"
+            isBankCharge -> "BANK_CHARGES"
             isCardTxn && direction == "DEBIT" -> "CC_PURCHASE"
             direction == "CREDIT" -> "INCOME"
             else -> "EXPENSE"
         }
 
-        val isExcluded = isCcPayment || isSelfTransfer
+        val isExcluded = isCcPayment || isSelfTransfer || isCashback || isLoanDisbursal || isInvestment || isAtmWithdrawal || isCashDeposit
         val category = when (transactionType) {
             "CC_BILL_PAYMENT" -> "Bills & Utilities"
+            "CASHBACK" -> "Cashback"
+            "LOAN_DISBURSAL" -> "Loan Disbursement"
+            "LOAN_REPAYMENT" -> "Loans & EMI"
+            "INVESTMENT" -> "Investments"
+            "ATM_WITHDRAWAL", "CASH_DEPOSIT" -> "Cash"
             "REFUND", "REVERSAL" -> "Refund"
             "INTEREST" -> "Interest"
             "BANK_CHARGES" -> "Bank Charges"
@@ -687,7 +728,10 @@ object BankSmsParser {
                 isExcludedFromTotals = isExcluded,
                 timestamp = timestamp,
                 confidenceScore = confidenceScore,
-                isCardTransaction = isCardTxn
+                isCardTransaction = isCardTxn,
+                targetCardMask = targetCardMask,
+                isInvestment = isInvestment,
+                isLoan = isLoanDisbursal || isLoanRepayment
             ),
             status = "VALID",
             reason = null,
@@ -701,9 +745,9 @@ object BankSmsParser {
 
     /**
      * Computes a deterministic SHA-256 fingerprint matching deduplication rules
-     * so local Room deduplication and cloud Supabase deduplication share identical keys.
+     * so local Room deduplication, Web deduplication, and Supabase deduplication share identical keys.
      */
-    fun computeFingerprint(parsed: ParsedSms): String {
+    fun computeFingerprint(parsed: ParsedSms, occurrenceIndex: Int? = null): String {
         val normAmount = String.format(Locale.US, "%.2f", parsed.amount)
         val normDir = parsed.direction.trim().uppercase(Locale.US)
         val normBank = parsed.bankName.ifBlank { "bank" }
@@ -713,20 +757,25 @@ object BankSmsParser {
         val normMask = parsed.accountMask.ifBlank { "xx0000" }
             .trim()
             .lowercase(Locale.US)
-        val dateIso = parsed.transactionDateIso.ifBlank { toUtcIso(parsed.timestamp) }
+        val ms = if (parsed.transactionDateMs > 0L) parsed.transactionDateMs else parsed.timestamp
+        val dateIso = parsed.transactionDateIso.ifBlank { toUtcIso(ms) }
         val normRef = (parsed.referenceId ?: "").trim().lowercase(Locale.US)
 
         val payload = if (normRef.length >= 6) {
             val dateDay = if (dateIso.length >= 10) dateIso.substring(0, 10) else dateIso
             "$normRef|$normBank|$normAmount|$normDir|$dateDay"
         } else {
-            val dateHour = if (dateIso.length >= 13) dateIso.substring(0, 13) else dateIso
+            val istSecFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply {
+                timeZone = IstTime.ZONE
+            }
+            val istSeconds = istSecFmt.format(Date(ms))
             val normMerchant = (parsed.merchant ?: "")
                 .trim()
                 .lowercase(Locale.US)
                 .replace(Regex("\\s+"), "")
-                .take(12)
-            "$dateHour|$normAmount|$normDir|$normMask|$normMerchant"
+                .take(16)
+            val seq = if (occurrenceIndex != null) "|seq=$occurrenceIndex" else ""
+            "$istSeconds|$normBank|$normAmount|$normDir|$normMask|$normMerchant$seq"
         }
 
         val digest = MessageDigest.getInstance("SHA-256")

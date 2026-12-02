@@ -12,6 +12,7 @@ import React, {
 import { parseBankSms } from '@/lib/parser';
 import type { ParsedTransaction } from '@/lib/types';
 import {
+  broadcastSyncMessage,
   enqueueBrowserSync,
   flushBrowserSyncQueue,
   getPendingBrowserSyncCount,
@@ -19,6 +20,7 @@ import {
 import { useToast } from '@/components/ui/Toast';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { createBrowserSupabaseClient } from '@/lib/supabase/client';
+import { APP_VERSION } from '@/lib/version';
 
 export type SmsPermissionState = 'prompt' | 'granted' | 'denied' | 'unsupported';
 export type HistoricalScanStatus = 'PENDING' | 'IN_PROGRESS' | 'COMPLETED';
@@ -157,6 +159,7 @@ export function SmsProvider({ children }: { children: React.ReactNode }) {
         setAutoSyncCount((prev) => prev + count);
       }
       if (emitEvent && typeof window !== 'undefined' && count > 0) {
+        broadcastSyncMessage('MUTATION', { count });
         window.dispatchEvent(
           new CustomEvent('monzi:sms-synced', { detail: { internal: true, count } })
         );
@@ -525,7 +528,7 @@ export function SmsProvider({ children }: { children: React.ReactNode }) {
     const nativeAvailable = Boolean(window.MonziNative?.isAndroidApp?.());
     const deviceIdentifier = getOrCreateDeviceIdentifier(nativeAvailable);
     const platform = detectPlatform(nativeAvailable);
-    const appVersion = window.MonziNative?.getAppVersion?.() || '2.0.0';
+    const appVersion = window.MonziNative?.getAppVersion?.() || APP_VERSION;
 
     void fetch('/api/devices', {
       method: 'POST',

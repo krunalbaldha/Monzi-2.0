@@ -1,4 +1,4 @@
-import { ParsedTransaction } from '@/lib/types';
+import type { ParsedTransaction } from '@/lib/types';
 
 /**
  * Production-Grade Intelligent Parser for Indian Financial Bank SMS messages.
@@ -412,14 +412,23 @@ export function inspectBankSms(
     }
   }
 
-  // 9. Available Balance
+  // 9. Available Balance / Available Credit Limit
   let parsedBalance: number | undefined;
+  let parsedCreditLimit: number | undefined;
   const balMatch = text.match(
-    /(?:avl bal|avail bal|available balance|avl\. bal|clear bal|bal(?:ance)?)\s*(?:is|:)?\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d{1,2})?)/i
+    /(?:avl\s*bal(?:ance)?|avail\s*bal(?:ance)?|available\s*balance|avl\.?\s*bal|clear\s*bal|bal(?:ance)?|avl\s*lmt|avail(?:able)?\s*(?:credit\s*)?limit|avail\s*limit)\s*(?:is|:)?\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d{1,2})?)/i
   );
   if (balMatch) {
     const v = parseFloat(balMatch[1].replace(/,/g, ''));
     if (!isNaN(v)) parsedBalance = v;
+  }
+
+  const limitMatch = text.match(
+    /(?:total\s*credit\s*limit|credit\s*limit(?:\s*of)?|card\s*limit)\s*(?:is|:)?\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d{1,2})?)/i
+  );
+  if (limitMatch && !/avail(?:able)?\s*(?:credit\s*)?limit/i.test(limitMatch[0])) {
+    const lv = parseFloat(limitMatch[1].replace(/,/g, ''));
+    if (!isNaN(lv) && lv > 0) parsedCreditLimit = lv;
   }
 
   // 10. Reference ID
@@ -482,29 +491,125 @@ export function inspectBankSms(
   // 14. Extract True Transaction Date from SMS Body
   const transactionDate = extractTransactionDate(text, fallbackTimestamp);
 
-  // 15. Special transaction flags (avoid misclassifying NEFT salary/income as self-transfer)
+  // 15. Special transaction flags & unified audit classification
   const isSelfTransfer =
     /\b(own account|self transfer|internal transfer|same bank transfer|between your accounts|transfer to your own|linked account transfer|trf to self|to own a\/c)\b/i.test(
       text
     );
-  const isCashback = /\b(cashback|reward credited|cashback received|reward points credited)\b/i.test(text);
-  const isRefund = direction === 'CREDIT' && isRefundKeyword;
+  const isCashback =
+    direction === 'CREDIT' &&
+    /\b(cashback|reward credited|cashback received|reward points credited)\b/i.test(text);
+  const isReversalKeyword = /\b(reversal|reversed back|auto-?reversed|txn reversed|transaction reversed)\b/i.test(text);
+  const isRefund = direction === 'CREDIT' && (isRefundKeyword || isReversalKeyword) && !isCashback;
+  const isCcPayment =
+    /\b(credit card bill|credit card payment|card payment|cc payment|cc bill|paid towards.*card|payment towards.*credit card|cred\.club|cred pay|card ending.*\b(?:credited|payment received))\b/i.test(
+      text
+    );
 
-  // 16. Financial Classification
+  // Extract explicit target credit card mask on bill payment SMS (e.g. "Credit Card XX9012" or "card ending 4321")
+  let targetCardMask: string | undefined;
+  if (isCcPayment) {
+    const targetMaskMatch = text.match(
+      /(?:credit\s*card|card\s*(?:no\.?|ending|xx|x{2,4})|towards\s+card)\s*(?:no\.?|ending\s*(?:with|in)?|xx|\*+)?\s*([0-9]{4})/i
+    );
+    if (targetMaskMatch) {
+      targetCardMask = `XX${targetMaskMatch[1]}`;
+    } else if (/credit\s*card/i.test(text) && direction === 'CREDIT' && accountMask !== 'XX0000') {
+      targetCardMask = accountMask;
+    }
+  }
+
+  const isCardTransaction =
+    !isCcPayment &&
+    /\b(credit card|cc txn|spent on.*card|card ending|on your card)\b/i.test(text) &&
+    !/\b(a\/c|acct|account)\b/i.test(text.split(/card/i)[0] || '');
+
+  const isLoanDisbursal =
+    direction === 'CREDIT' &&
+    !isRefund &&
+    !isCashback &&
+    /\b(loan disbursed|loan amount.*credited|loan credited|personal loan|home loan|auto loan|gold loan|mudra loan|credit line.*disbursed|bajaj finserv.*disbursed)\b/i.test(
+      text
+    );
+
+  const isLoanRepayment =
+    direction === 'DEBIT' &&
+    !isCcPayment &&
+    /\b(emi\b|loan emi|loan repayment|loan installment|home loan|personal loan|car loan|auto loan|bajaj finance)\b/i.test(
+      text
+    );
+
+  const isInvestment =
+    direction === 'DEBIT' &&
+    !isCcPayment &&
+    /\b(zerodha|groww|upstox|angel one|angel broking|kuvera|coin by zerodha|sip|mutual fund|amc|cams|kfintech|nse|bse|ppf|nps|sovereign gold|fd booked|fixed deposit|smallcase|icicidirect|hdfc securities|kotak securities)\b/i.test(
+      text
+    );
+
+  const isInterest =
+    direction === 'CREDIT' &&
+    !isRefund &&
+    !isCashback &&
+    /\b(interest credited|int\.?\s*pd|savings interest|quarterly interest|fd interest)\b/i.test(text);
+
+  const isBankCharges =
+    direction === 'DEBIT' &&
+    !isCcPayment &&
+    /\b(annual fee|sms charge|maintenance charge|cheque bounce charge|service charge|gst charge|late fee|minimum balance charge|markup fee|convenience fee)\b/i.test(
+      text
+    );
+
+  const isAtmWithdrawal =
+    direction === 'DEBIT' &&
+    !isCardTransaction &&
+    /\b(atm\b|cash withdrawal|atm wdl|nfs.*wdl)\b/i.test(text);
+
+  const isCashDeposit =
+    direction === 'CREDIT' &&
+    /\b(cash deposit|cdm deposit|cash deposited)\b/i.test(text);
+
+  // 16. Financial Classification (Unified across Web, Android, and Supabase)
   let transactionType: ParsedTransaction['transaction_type'] = 'UNCLASSIFIED';
-  if (/credit card bill|card payment|cc payment|paid towards.*card/i.test(text)) {
+  if (isCcPayment) {
     transactionType = 'CC_BILL_PAYMENT';
   } else if (isSelfTransfer) {
     transactionType = 'TRANSFER';
+  } else if (isCashback) {
+    transactionType = 'CASHBACK';
+  } else if (isReversalKeyword && direction === 'CREDIT') {
+    transactionType = 'REVERSAL';
   } else if (isRefund) {
     transactionType = 'REFUND';
+  } else if (isLoanDisbursal) {
+    transactionType = 'LOAN_DISBURSAL';
+  } else if (isLoanRepayment) {
+    transactionType = 'LOAN_REPAYMENT';
+  } else if (isInvestment) {
+    transactionType = 'INVESTMENT';
+  } else if (isInterest) {
+    transactionType = 'INTEREST';
+  } else if (isCashDeposit) {
+    transactionType = 'CASH_DEPOSIT';
+  } else if (isAtmWithdrawal) {
+    transactionType = 'ATM_WITHDRAWAL';
+  } else if (isBankCharges) {
+    transactionType = 'BANK_CHARGES';
+  } else if (isCardTransaction && direction === 'DEBIT') {
+    transactionType = 'CC_PURCHASE';
   } else if (direction === 'CREDIT') {
     transactionType = 'INCOME';
   } else {
     transactionType = 'EXPENSE';
   }
 
-  const category = classifyMerchant(merchant || '', text);
+  let category = classifyMerchant(merchant || '', text);
+  if (transactionType === 'CC_BILL_PAYMENT') category = 'Bills & Utilities';
+  else if (transactionType === 'CASHBACK') category = 'Cashback';
+  else if (transactionType === 'LOAN_DISBURSAL') category = 'Loan Disbursement';
+  else if (transactionType === 'LOAN_REPAYMENT') category = 'Loans & EMI';
+  else if (transactionType === 'INVESTMENT') category = 'Investments';
+  else if (transactionType === 'TRANSFER') category = 'Transfer';
+  else if (transactionType === 'ATM_WITHDRAWAL' || transactionType === 'CASH_DEPOSIT') category = 'Cash';
 
   return {
     status: 'VALID',
@@ -517,6 +622,8 @@ export function inspectBankSms(
       reference_id: referenceId,
       payment_mode: paymentMode,
       parsed_available_balance: parsedBalance,
+      parsed_credit_limit: parsedCreditLimit,
+      target_card_mask: targetCardMask,
       transaction_date: transactionDate,
       transaction_type: transactionType,
       transaction_category: category,
@@ -524,6 +631,9 @@ export function inspectBankSms(
       is_self_transfer: isSelfTransfer,
       is_cashback: isCashback,
       is_refund: isRefund,
+      is_card_transaction: isCardTransaction,
+      is_investment: isInvestment,
+      is_loan: isLoanDisbursal || isLoanRepayment,
     },
   };
 }

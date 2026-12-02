@@ -651,11 +651,12 @@ fun TransactionsScreen(
             onDismissRequest = { showDateRangePicker = false },
             confirmButton = {
                 TextButton(onClick = {
-                    val start = pickerState.selectedStartDateMillis
-                    val end = pickerState.selectedEndDateMillis?.let { it + 86_399_999L }
-                    if (start != null && end != null) {
-                        customStartMs = start
-                        customEndMs = end
+                    val rawStart = pickerState.selectedStartDateMillis
+                    val rawEnd = pickerState.selectedEndDateMillis
+                    if (rawStart != null && rawEnd != null) {
+                        val (istStart, istEnd) = IstTime.utcPickerRangeToIstMillis(rawStart, rawEnd)
+                        customStartMs = istStart
+                        customEndMs = istEnd
                         datePreset = TxDatePreset.CUSTOM
                     }
                     showDateRangePicker = false

@@ -17,10 +17,19 @@ data class ReconciledAccountSummary(
     val reconciliationStatus: String,
     val creditLimit: Double? = null,
     val availableCredit: Double? = null,
-    val utilizationPercent: Double = 0.0
+    val utilizationPercent: Double = 0.0,
+    val closingBalance: Double = calculatedBalance,
+    val ledgerCompleteness: String = "COMPLETE",
+    val rawSignedBalance: Double = calculatedBalance
 )
 
 object ReconciliationEngine {
+
+    private val txComparator = compareBy<TransactionEntity>(
+        { it.transactionDateMs },
+        { it.createdAt },
+        { it.localId }
+    )
 
     fun reconcileAccountLedger(
         account: AccountEntity,
@@ -28,17 +37,25 @@ object ReconciliationEngine {
         adjustments: List<AccountBalanceAdjustmentEntity>,
         snapshots: List<AccountBalanceSnapshotEntity>
     ): ReconciledAccountSummary {
+        val openingDateMs = account.openingBalanceDateMs
         val accountTxns = transactions.filter {
             it.accountId == account.id &&
                 it.transactionStatus != "FAILED" &&
-                it.duplicateStatus != "EXACT_DUPLICATE"
-        }
+                it.transactionStatus != "REVERSED" &&
+                it.duplicateStatus != "EXACT_DUPLICATE" &&
+                (openingDateMs == null || it.transactionDateMs >= openingDateMs)
+        }.sortedWith(txComparator)
+        val txById = accountTxns.associateBy { it.localId }
+
+        val needsMapping = account.accountNumberMask.equals("XX0000", ignoreCase = true) ||
+            account.mappingStatus == "NEEDS_ACCOUNT_MAPPING" ||
+            account.accountStatus == "NEEDS_ACCOUNT_MAPPING"
+
         val approvedAdjSum = MoneyMath.sum(
             adjustments.filter { it.accountId == account.id && it.approved }.map { it.adjustmentAmount }
         )
 
-        val calculated = if (account.accountType == "CREDIT_CARD") {
-            // Accumulate signed delta before clamping at 0 so list order (DESC vs ASC) never distorts final outstanding debt.
+        if (account.accountType == "CREDIT_CARD") {
             var netDelta = 0.0
             for (tx in accountTxns) {
                 netDelta = if (tx.direction == "DEBIT") {
@@ -47,55 +64,144 @@ object ReconciliationEngine {
                     MoneyMath.subtract(netDelta, tx.amount)
                 }
             }
-            maxOf(0.0, MoneyMath.add(MoneyMath.add(account.openingBalance, netDelta), approvedAdjSum))
-        } else {
-            var balance = account.openingBalance
-            for (tx in accountTxns) {
-                balance = if (tx.direction == "CREDIT") {
-                    MoneyMath.add(balance, tx.amount)
-                } else {
-                    MoneyMath.subtract(balance, tx.amount)
+            val rawSigned = MoneyMath.add(MoneyMath.add(account.openingBalance, netDelta), approvedAdjSum)
+            val calculated = maxOf(0.0, rawSigned)
+            val hasLedger = accountTxns.isNotEmpty() || account.openingBalance != 0.0 || approvedAdjSum != 0.0
+            val closing = if (hasLedger) calculated else maxOf(0.0, MoneyMath.round2(account.currentBalance))
+
+            var inferredLimit: Double? = null
+            if (account.creditLimit != null && account.creditLimit > 0.0) {
+                inferredLimit = account.creditLimit
+            } else if (account.availableBalance != null && account.availableBalance >= 0.0) {
+                val latestWithBal = accountTxns.lastOrNull { it.parsedAvailableBalance != null }
+                val matchesLatest = accountTxns.isEmpty() ||
+                    (latestWithBal != null &&
+                        latestWithBal.localId == accountTxns.last().localId &&
+                        abs((latestWithBal.parsedAvailableBalance ?: 0.0) - account.availableBalance) <= 1.0)
+                if (matchesLatest) {
+                    val cand = MoneyMath.add(account.availableBalance, closing)
+                    if (cand > 0.0 && cand >= closing) inferredLimit = cand
                 }
             }
-            MoneyMath.add(balance, approvedAdjSum)
+
+            val availCredit = if (inferredLimit != null) {
+                maxOf(0.0, MoneyMath.subtract(inferredLimit, rawSigned))
+            } else account.availableBalance
+
+            val utilization = if (inferredLimit != null && inferredLimit > 0.0) {
+                MoneyMath.percentage(closing, inferredLimit)
+            } else 0.0
+
+            val ccStatus = if (needsMapping) "NEEDS_ACCOUNT_MAPPING" else account.reconciliationStatus
+            return ReconciledAccountSummary(
+                account = account.copy(
+                    currentBalance = MoneyMath.round2(closing),
+                    reconciliationStatus = ccStatus,
+                    creditLimit = inferredLimit ?: account.creditLimit,
+                    availableBalance = availCredit?.let { MoneyMath.round2(it) } ?: account.availableBalance,
+                    ledgerCompleteness = if (needsMapping) "UNMAPPED" else "COMPLETE"
+                ),
+                calculatedBalance = MoneyMath.round2(calculated),
+                latestSnapshot = null,
+                discrepancyAmount = 0.0,
+                reconciliationStatus = ccStatus,
+                creditLimit = inferredLimit,
+                availableCredit = availCredit?.let { MoneyMath.round2(it) },
+                utilizationPercent = utilization,
+                closingBalance = MoneyMath.round2(closing),
+                ledgerCompleteness = if (needsMapping) "UNMAPPED" else "COMPLETE",
+                rawSignedBalance = MoneyMath.round2(rawSigned)
+            )
         }
+
+        // Bank / Wallet / Loan / Investment / Cash accounts
+        var balance = account.openingBalance
+        for (tx in accountTxns) {
+            balance = if (tx.direction == "CREDIT") {
+                MoneyMath.add(balance, tx.amount)
+            } else {
+                MoneyMath.subtract(balance, tx.amount)
+            }
+        }
+        val calculated = MoneyMath.round2(MoneyMath.add(balance, approvedAdjSum))
 
         val latestSnapshot = snapshots
             .filter { it.accountId == account.id }
-            .maxByOrNull { it.snapshotAtMs }
+            .maxWithOrNull(compareBy<AccountBalanceSnapshotEntity>({ it.snapshotAtMs }, { it.id }))
 
-        val discrepancy = if (latestSnapshot != null && account.accountType != "CREDIT_CARD") {
-            MoneyMath.subtract(latestSnapshot.reportedBalance, calculated)
-        } else 0.0
+        val fallbackTxAnchor = if (latestSnapshot == null) {
+            accountTxns.lastOrNull { it.parsedAvailableBalance != null }
+        } else null
 
-        val status = when {
-            account.bankName == "Bank" && account.accountNumberMask == "XX0000" -> "NEEDS_ACCOUNT_MAPPING"
-            latestSnapshot == null -> "CALCULATED_ONLY"
-            abs(discrepancy) > 0.01 -> "DISCREPANCY_DETECTED"
-            else -> "RECONCILED"
+        val anchorMs = latestSnapshot?.snapshotAtMs ?: fallbackTxAnchor?.transactionDateMs
+        val anchorBalance = latestSnapshot?.reportedBalance ?: fallbackTxAnchor?.parsedAvailableBalance
+        val anchorTxId = latestSnapshot?.sourceTransactionId ?: fallbackTxAnchor?.localId
+        val anchorTx = anchorTxId?.let { txById[it] }
+
+        val closing: Double
+        val discrepancy: Double
+        val status: String
+        val completeness: String
+
+        if (anchorMs != null && anchorBalance != null) {
+            val postAnchorTxns = accountTxns.filter { tx ->
+                if (anchorTxId != null && tx.localId == anchorTxId) return@filter false
+                when {
+                    tx.transactionDateMs > anchorMs -> true
+                    tx.transactionDateMs < anchorMs -> false
+                    anchorTx != null -> txComparator.compare(tx, anchorTx) > 0
+                    else -> tx.createdAt > anchorMs
+                }
+            }
+            var running: Double = anchorBalance
+            for (tx in postAnchorTxns) {
+                running = if (tx.direction == "CREDIT") {
+                    MoneyMath.add(running, tx.amount)
+                } else {
+                    MoneyMath.subtract(running, tx.amount)
+                }
+            }
+            closing = MoneyMath.round2(running)
+            discrepancy = MoneyMath.subtract(closing, calculated)
+            val hasDisc = abs(discrepancy) > 1.0
+            completeness = when {
+                needsMapping -> "UNMAPPED"
+                hasDisc -> "INCOMPLETE_HISTORY"
+                else -> "COMPLETE"
+            }
+            status = when {
+                needsMapping -> "NEEDS_ACCOUNT_MAPPING"
+                hasDisc -> "DISCREPANCY_DETECTED"
+                else -> "RECONCILED"
+            }
+        } else {
+            closing = if (accountTxns.isEmpty() && account.openingBalance == 0.0 && approvedAdjSum == 0.0 && account.currentBalance != 0.0) {
+                MoneyMath.round2(account.currentBalance)
+            } else {
+                calculated
+            }
+            discrepancy = 0.0
+            completeness = if (needsMapping) "UNMAPPED" else "COMPLETE"
+            status = if (needsMapping) "NEEDS_ACCOUNT_MAPPING" else "CALCULATED_ONLY"
         }
-
-        val limit = account.creditLimit
-        val availCredit = if (account.accountType == "CREDIT_CARD" && limit != null) {
-            maxOf(0.0, MoneyMath.subtract(limit, calculated))
-        } else account.availableBalance
-
-        val utilization = if (account.accountType == "CREDIT_CARD" && limit != null && limit > 0.0) {
-            MoneyMath.percentage(calculated, limit)
-        } else 0.0
 
         return ReconciledAccountSummary(
             account = account.copy(
+                currentBalance = closing,
                 reconciliationStatus = status,
-                availableBalance = availCredit ?: account.availableBalance
+                availableBalance = closing,
+                ledgerCompleteness = completeness
             ),
-            calculatedBalance = MoneyMath.round2(calculated),
+            calculatedBalance = calculated,
             latestSnapshot = latestSnapshot,
-            discrepancyAmount = MoneyMath.round2(discrepancy),
+            discrepancyAmount = discrepancy,
             reconciliationStatus = status,
-            creditLimit = limit,
-            availableCredit = availCredit?.let { MoneyMath.round2(it) },
-            utilizationPercent = utilization
+            creditLimit = account.creditLimit,
+            availableCredit = null,
+            utilizationPercent = 0.0,
+            closingBalance = closing,
+            ledgerCompleteness = completeness,
+            rawSignedBalance = closing
         )
     }
 
@@ -161,33 +267,12 @@ object ReconciliationEngine {
 
         for (acc in accounts) {
             val summary = reconcileAccountLedger(acc, allTxns, allAdjustments, snapshots)
-            val snap = summary.latestSnapshot
-            // Preserve BANK_REPORTED balance anchored on latest SMS snapshot + subsequent valid txns
-            // so incomplete historical SMS logs never overwrite a verified bank balance.
-            val nextBalance = if (acc.balanceSource == "BANK_REPORTED" && acc.accountType != "CREDIT_CARD" && snap != null) {
-                val postSnapTxns = allTxns.filter {
-                    it.accountId == acc.id &&
-                        it.localId != snap.sourceTransactionId &&
-                        it.transactionDateMs > snap.snapshotAtMs &&
-                        it.transactionStatus != "FAILED" &&
-                        it.duplicateStatus != "EXACT_DUPLICATE"
-                }
-                var bal = snap.reportedBalance
-                for (tx in postSnapTxns) {
-                    bal = if (tx.direction == "CREDIT") MoneyMath.add(bal, tx.amount) else MoneyMath.subtract(bal, tx.amount)
-                }
-                val postAdj = MoneyMath.sum(
-                    allAdjustments.filter { it.accountId == acc.id && it.approved && it.createdAtMs > snap.snapshotAtMs }
-                        .map { it.adjustmentAmount }
-                )
-                MoneyMath.round2(MoneyMath.add(bal, postAdj))
-            } else {
-                summary.calculatedBalance
-            }
             val updated = acc.copy(
-                currentBalance = nextBalance,
+                currentBalance = summary.closingBalance,
                 reconciliationStatus = summary.reconciliationStatus,
-                availableBalance = summary.availableCredit ?: if (acc.balanceSource == "BANK_REPORTED" && acc.accountType != "CREDIT_CARD") nextBalance else acc.availableBalance,
+                ledgerCompleteness = summary.ledgerCompleteness,
+                balanceSource = if (summary.latestSnapshot != null && acc.accountType != "CREDIT_CARD") "BANK_REPORTED" else acc.balanceSource,
+                availableBalance = summary.availableCredit ?: if (acc.accountType != "CREDIT_CARD") summary.closingBalance else acc.availableBalance,
                 creditLimit = summary.creditLimit ?: acc.creditLimit,
                 updatedAtMs = System.currentTimeMillis()
             )

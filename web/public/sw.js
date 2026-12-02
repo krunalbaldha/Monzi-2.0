@@ -1,5 +1,5 @@
-// Monzi 2.0 Production Service Worker
-const CACHE_NAME = 'monzi-cache-v2';
+// Monetra Production Service Worker
+const CACHE_NAME = 'monetra-cache-v3';
 const STATIC_ASSETS = [
   '/',
   '/manifest.json',

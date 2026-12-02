@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS public.accounts (
     initial_balance NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
     opening_balance NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
     current_balance NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+    available_balance NUMERIC(14, 2),
     balance_source VARCHAR(24) NOT NULL DEFAULT 'CALCULATED',
     account_status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
     last_synced_at TIMESTAMPTZ,
@@ -107,8 +108,12 @@ CREATE TABLE IF NOT EXISTS public.transactions (
     parsed_available_balance NUMERIC(14, 2),    -- The "Avl Bal" stated in the SMS
 
     -- Accounting flags
+    is_self_transfer BOOLEAN NOT NULL DEFAULT FALSE,
+    is_refund BOOLEAN NOT NULL DEFAULT FALSE,
     is_excluded_from_totals BOOLEAN NOT NULL DEFAULT FALSE, -- True for Transfers & CC bill payments
     linked_transaction_id UUID REFERENCES public.transactions(id) ON DELETE SET NULL, -- For refunds/transfers
+    transfer_group_id UUID,
+    idempotency_key VARCHAR(120),
 
     notes TEXT,
     currency VARCHAR(10) NOT NULL DEFAULT 'INR',
@@ -203,7 +208,11 @@ CREATE INDEX IF NOT EXISTS idx_transactions_date ON public.transactions (transac
 CREATE INDEX IF NOT EXISTS idx_transactions_user_date ON public.transactions (user_id, transaction_date DESC);
 CREATE INDEX IF NOT EXISTS idx_transactions_user_ref ON public.transactions (user_id, reference_id);
 CREATE INDEX IF NOT EXISTS idx_transactions_account ON public.transactions (account_id);
+CREATE INDEX IF NOT EXISTS idx_transactions_user_account_date ON public.transactions (user_id, account_id, transaction_date DESC);
 CREATE INDEX IF NOT EXISTS idx_transactions_type ON public.transactions (transaction_type);
+CREATE INDEX IF NOT EXISTS idx_transactions_user_type_date ON public.transactions (user_id, transaction_type, transaction_date DESC);
+CREATE INDEX IF NOT EXISTS idx_transactions_user_status ON public.transactions (user_id, transaction_status, duplicate_status);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_transactions_user_idempotency ON public.transactions (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_transactions_category ON public.transactions (category_id);
 CREATE INDEX IF NOT EXISTS idx_webauthn_user ON public.webauthn_credentials (user_id);
 CREATE INDEX IF NOT EXISTS idx_sms_logs_user_date ON public.sms_processing_logs (user_id, created_at DESC);

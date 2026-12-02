@@ -1,210 +1,312 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
-import { X, ArrowDownLeft, ArrowUpRight, CheckCircle2, ChevronDown, StickyNote } from 'lucide-react';
-import { Account, Category } from '@/lib/types';
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  X,
+  ArrowUpRight,
+  ArrowDownLeft,
+  ArrowLeftRight,
+  CreditCard,
+  CheckCircle2,
+  StickyNote,
+} from 'lucide-react';
+import { useFinanceStore } from '@/components/finance/FinanceStoreProvider';
 import { useToast } from '@/components/ui/Toast';
+
+export type EntryMode = 'EXPENSE' | 'INCOME' | 'TRANSFER' | 'CC_BILL_PAYMENT';
 
 interface AddTransactionModalProps {
   isOpen: boolean;
+  initialMode?: EntryMode;
   onClose: () => void;
-  onSuccess: () => void;
+  onSuccess?: () => void;
 }
 
 const PAYMENT_MODES = [
   { label: 'UPI', value: 'UPI' },
-  { label: 'Card', value: 'CREDIT_CARD' },
-  { label: 'Cash', value: 'CASH' },
-  { label: 'NEFT', value: 'NEFT' },
+  { label: 'Card', value: 'CARD' },
   { label: 'IMPS', value: 'IMPS' },
+  { label: 'NEFT', value: 'NEFT' },
+  { label: 'Cash', value: 'CASH' },
 ];
 
 function getLocalNowInput(): string {
   const now = new Date();
   const offset = now.getTimezoneOffset();
-  const local = new Date(now.getTime() - offset * 60000);
-  return local.toISOString().slice(0, 16);
+  return new Date(now.getTime() - offset * 60000).toISOString().slice(0, 16);
 }
 
-export function AddTransactionModal({ isOpen, onClose, onSuccess }: AddTransactionModalProps) {
+export function AddTransactionModal({
+  isOpen,
+  initialMode = 'EXPENSE',
+  onClose,
+  onSuccess,
+}: AddTransactionModalProps) {
+  const { accounts, categories, createTransaction } = useFinanceStore();
+  const toast = useToast();
+
+  const [mode, setMode] = useState<EntryMode>(initialMode);
   const [amount, setAmount] = useState('');
-  const [direction, setDirection] = useState<'DEBIT' | 'CREDIT'>('DEBIT');
   const [merchant, setMerchant] = useState('');
-  const [accountId, setAccountId] = useState('');
+  const [sourceAccountId, setSourceAccountId] = useState('');
+  const [destAccountId, setDestAccountId] = useState('');
   const [categoryId, setCategoryId] = useState('');
-  const [isCatDropdownOpen, setIsCatDropdownOpen] = useState(false);
   const [paymentMode, setPaymentMode] = useState('UPI');
   const [notes, setNotes] = useState('');
   const [showNotes, setShowNotes] = useState(false);
   const [transactionDate, setTransactionDate] = useState(getLocalNowInput);
-  const [accounts, setAccounts] = useState<Account[]>([]);
-  const [categories, setCategories] = useState<Category[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);
-  const toast = useToast();
+
+  const bankAccounts = useMemo(
+    () => accounts.filter((a) => a.account_type !== 'CREDIT_CARD'),
+    [accounts]
+  );
+  const creditCards = useMemo(
+    () => accounts.filter((a) => a.account_type === 'CREDIT_CARD'),
+    [accounts]
+  );
 
   useEffect(() => {
     if (isOpen) {
       document.body.style.overflow = 'hidden';
+      setMode(initialMode);
       setIsSuccess(false);
-      setIsCatDropdownOpen(false);
       setTransactionDate(getLocalNowInput());
-
-      Promise.all([
-        fetch('/api/accounts').then((r) => r.json()),
-        fetch('/api/categories').then((r) => r.json()),
-      ])
-        .then(([accData, catData]) => {
-          if (accData.accounts) {
-            setAccounts(accData.accounts);
-            if (accData.accounts.length > 0 && !accountId) {
-              setAccountId(accData.accounts[0].id);
-            }
-          }
-          if (catData.categories) {
-            setCategories(catData.categories);
-            if (catData.categories.length > 0 && !categoryId) {
-              setCategoryId(catData.categories[0].id);
-            }
-          }
-        })
-        .catch((err) => console.error('Failed to load accounts/categories', err));
     } else {
       document.body.style.overflow = '';
     }
-
     return () => {
       document.body.style.overflow = '';
     };
-  }, [isOpen, accountId, categoryId]);
+  }, [isOpen, initialMode]);
 
-  if (!isOpen) return null;
+  useEffect(() => {
+    if (!isOpen) return;
+    if (!sourceAccountId && accounts.length > 0) {
+      const firstBank = bankAccounts[0]?.id || accounts[0].id;
+      setSourceAccountId(firstBank);
+    }
+    if (mode === 'TRANSFER') {
+      const other = accounts.find((a) => a.id !== (sourceAccountId || accounts[0]?.id));
+      if (other && (!destAccountId || destAccountId === sourceAccountId)) {
+        setDestAccountId(other.id);
+      }
+    } else if (mode === 'CC_BILL_PAYMENT') {
+      if (creditCards.length > 0 && !creditCards.some((c) => c.id === destAccountId)) {
+        setDestAccountId(creditCards[0].id);
+      }
+    }
+  }, [isOpen, mode, accounts, bankAccounts, creditCards, sourceAccountId, destAccountId]);
 
-  const matchingCategories = React.useMemo(() => {
-    const wantIncome = direction === 'CREDIT';
+  const matchingCategories = useMemo(() => {
+    if (mode === 'TRANSFER') return [];
+    const wantIncome = mode === 'INCOME';
     const filtered = categories.filter((c) => Boolean(c.is_income) === wantIncome);
     return filtered.length > 0 ? filtered : categories;
-  }, [categories, direction]);
+  }, [categories, mode]);
 
-  const selectedCategory = categories.find((c) => c.id === categoryId) || null;
+  useEffect(() => {
+    if (!isOpen || mode === 'TRANSFER' || mode === 'CC_BILL_PAYMENT') return;
+    if (matchingCategories.length > 0 && !matchingCategories.some((c) => c.id === categoryId)) {
+      setCategoryId(matchingCategories[0].id);
+    }
+  }, [isOpen, mode, matchingCategories, categoryId]);
+
+  if (!isOpen) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const numAmount = parseFloat(amount);
-    if (!numAmount || isNaN(numAmount) || numAmount <= 0) {
-      toast.error('Please enter a valid amount');
+    if (!numAmount || Number.isNaN(numAmount) || numAmount <= 0) {
+      toast.error('Enter a valid positive amount');
+      return;
+    }
+
+    if (mode === 'TRANSFER') {
+      if (!sourceAccountId || !destAccountId) {
+        toast.error('Select both source and destination accounts');
+        return;
+      }
+      if (sourceAccountId === destAccountId) {
+        toast.error('Source and destination accounts must be different');
+        return;
+      }
+    }
+
+    if (mode === 'CC_BILL_PAYMENT' && !sourceAccountId) {
+      toast.error('Select the bank account paying the credit card bill');
       return;
     }
 
     setIsSubmitting(true);
     try {
-      const res = await fetch('/api/transactions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const isoDate = new Date(transactionDate).toISOString();
+      let payload: Record<string, unknown>;
+
+      if (mode === 'TRANSFER') {
+        payload = {
           amount: numAmount,
-          direction,
-          merchant: merchant.trim() || (direction === 'CREDIT' ? 'Income Deposit' : 'General Expense'),
-          account_id: accountId || null,
+          transaction_type: 'TRANSFER',
+          direction: 'DEBIT',
+          source_account_id: sourceAccountId,
+          destination_account_id: destAccountId,
+          merchant: merchant.trim() || undefined,
+          payment_mode: paymentMode,
+          notes: notes.trim() || null,
+          transaction_date: isoDate,
+        };
+      } else if (mode === 'CC_BILL_PAYMENT') {
+        payload = {
+          amount: numAmount,
+          transaction_type: 'CC_BILL_PAYMENT',
+          direction: 'DEBIT',
+          account_id: sourceAccountId,
+          destination_account_id: destAccountId || undefined,
+          merchant: merchant.trim() || 'Credit Card Bill Payment',
+          payment_mode: paymentMode,
+          notes: notes.trim() || null,
+          transaction_date: isoDate,
+        };
+      } else {
+        payload = {
+          amount: numAmount,
+          direction: mode === 'INCOME' ? 'CREDIT' : 'DEBIT',
+          transaction_type: mode === 'INCOME' ? 'INCOME' : 'EXPENSE',
+          merchant: merchant.trim() || (mode === 'INCOME' ? 'Income Deposit' : 'General Expense'),
+          account_id: sourceAccountId || null,
           category_id: categoryId || null,
           payment_mode: paymentMode,
-          transaction_type: direction === 'CREDIT' ? 'INCOME' : 'EXPENSE',
           notes: notes.trim() || null,
-          transaction_date: new Date(transactionDate).toISOString(),
-        }),
-      });
+          transaction_date: isoDate,
+        };
+      }
 
+      const res = await createTransaction(payload);
       if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || 'Failed to save transaction');
+        throw new Error(res.error || 'Failed to save entry');
       }
 
       setIsSuccess(true);
-      toast.success(`₹${numAmount.toLocaleString('en-IN')} saved`);
+      if (res.queued) {
+        toast.info('Offline: saved to retry queue');
+      } else if (res.duplicate) {
+        toast.info('Duplicate prevented — existing entry preserved');
+      } else {
+        toast.success(`₹${numAmount.toLocaleString('en-IN')} recorded`);
+      }
+
       setTimeout(() => {
-        onSuccess();
+        onSuccess?.();
         onClose();
         setAmount('');
         setMerchant('');
         setNotes('');
         setShowNotes(false);
         setIsSuccess(false);
-      }, 650);
-    } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : 'Error creating transaction');
+      }, 500);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error saving entry');
     } finally {
       setIsSubmitting(false);
     }
   };
 
   const inputCls =
-    'w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100 text-slate-900 font-medium min-h-[44px]';
+    'w-full bg-white border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm outline-none focus:border-slate-900 focus:ring-2 focus:ring-slate-900/10 text-[#0B1220] font-medium min-h-[44px]';
+
+  const modeMeta: Record<EntryMode, { title: string; accent: string; hint: string }> = {
+    EXPENSE: {
+      title: 'Record Expense',
+      accent: 'text-rose-600',
+      hint: 'Counts toward expenses & reduces account balance (or increases CC due).',
+    },
+    INCOME: {
+      title: 'Record Income',
+      accent: 'text-emerald-600',
+      hint: 'Counts toward income & increases account balance.',
+    },
+    TRANSFER: {
+      title: 'Internal Bank Transfer',
+      accent: 'text-indigo-600',
+      hint: 'Moves funds between your own accounts. Never counted as income or expense.',
+    },
+    CC_BILL_PAYMENT: {
+      title: 'Credit Card Bill Payment',
+      accent: 'text-amber-600',
+      hint: 'Settles CC dues. Tracked card purchases are never double-counted.',
+    },
+  };
 
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-md p-3 sm:p-6 flex items-center justify-center min-h-screen animate-fade-in">
+    <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-950/50 backdrop-blur-sm p-3 sm:p-6 flex items-center justify-center min-h-screen animate-fade-in">
       <div className="fixed inset-0 -z-10" onClick={onClose} aria-hidden="true" />
 
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-100 my-auto w-full max-w-md p-5 sm:p-6 text-left animate-slide-up">
+      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 my-auto w-full max-w-lg p-5 sm:p-6 text-left animate-slide-up">
         {isSuccess ? (
           <div className="py-12 text-center space-y-3 animate-fade-in">
-            <div className="w-16 h-16 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto animate-bounce">
-              <CheckCircle2 className="w-9 h-9" />
+            <div className="w-14 h-14 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center mx-auto">
+              <CheckCircle2 className="w-8 h-8" />
             </div>
-            <h3 className="text-lg font-bold text-slate-900">Transaction Saved!</h3>
+            <h3 className="text-lg font-bold text-[#0B1220]">Ledger Updated</h3>
             <p className="text-xs text-slate-500">
-              ₹{parseFloat(amount || '0').toLocaleString('en-IN')} recorded to Supabase
+              Balances and dashboard totals synchronized.
             </p>
           </div>
         ) : (
           <>
-            {/* Header */}
             <div className="flex items-center justify-between pb-3 mb-4 border-b border-slate-100">
-              <h3 className="text-base font-bold text-slate-900 tracking-tight">Add Transaction</h3>
+              <div>
+                <h3 className="text-base font-bold text-[#0B1220] tracking-tight">
+                  {modeMeta[mode].title}
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">{modeMeta[mode].hint}</p>
+              </div>
               <button
                 type="button"
                 onClick={onClose}
-                className="p-2 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-all min-h-[44px] min-w-[44px] flex items-center justify-center"
-                aria-label="Close modal"
+                className="p-2 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors min-h-[40px] min-w-[40px] flex items-center justify-center"
+                aria-label="Close"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <form onSubmit={handleSubmit} className="space-y-4">
-              {/* Prominent CREDIT / DEBIT toggle pills */}
-              <div className="grid grid-cols-2 gap-2 p-1.5 bg-slate-100 rounded-xl">
-                <button
-                  type="button"
-                  onClick={() => setDirection('DEBIT')}
-                  className={`flex items-center justify-center gap-1.5 py-2.5 rounded-lg text-xs font-bold transition-all min-h-[44px] ${
-                    direction === 'DEBIT'
-                      ? 'bg-rose-500 text-white shadow-sm'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <ArrowUpRight className="w-4 h-4" />
-                  <span>DEBIT (Expense)</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDirection('CREDIT')}
-                  className={`flex items-center justify-center gap-1.5 py-2.5 rounded-lg text-xs font-bold transition-all min-h-[44px] ${
-                    direction === 'CREDIT'
-                      ? 'bg-emerald-500 text-white shadow-sm'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <ArrowDownLeft className="w-4 h-4" />
-                  <span>CREDIT (Income)</span>
-                </button>
+              {/* 4-Mode Selector */}
+              <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-xl">
+                {(
+                  [
+                    { id: 'EXPENSE', label: 'Expense', icon: ArrowUpRight },
+                    { id: 'INCOME', label: 'Income', icon: ArrowDownLeft },
+                    { id: 'TRANSFER', label: 'Transfer', icon: ArrowLeftRight },
+                    { id: 'CC_BILL_PAYMENT', label: 'CC Bill', icon: CreditCard },
+                  ] as const
+                ).map((item) => {
+                  const Icon = item.icon;
+                  const active = mode === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setMode(item.id)}
+                      className={`flex items-center justify-center gap-1 py-2 px-1.5 rounded-lg text-[11px] font-bold transition-all min-h-[38px] ${
+                        active
+                          ? 'bg-white text-[#0B1220] shadow-sm'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{item.label}</span>
+                    </button>
+                  );
+                })}
               </div>
 
-              {/* Large Prominent Amount Input */}
+              {/* Amount Input */}
               <div className="relative">
                 <span
-                  className={`absolute left-4 top-1/2 -translate-y-1/2 text-2xl font-bold ${
-                    direction === 'CREDIT' ? 'text-emerald-600' : 'text-rose-500'
-                  }`}
+                  className={`absolute left-4 top-1/2 -translate-y-1/2 text-2xl font-bold ${modeMeta[mode].accent}`}
                 >
                   ₹
                 </span>
@@ -213,174 +315,229 @@ export function AddTransactionModal({ isOpen, onClose, onSuccess }: AddTransacti
                   step="0.01"
                   min="0.01"
                   required
-                  placeholder="0"
+                  placeholder="0.00"
                   value={amount}
                   onChange={(e) => setAmount(e.target.value)}
-                  className="w-full pl-10 pr-4 py-4 text-3xl font-mono font-bold rounded-2xl bg-slate-50 border border-slate-200 outline-none focus:bg-white focus:border-blue-400 focus:ring-2 focus:ring-blue-100 text-slate-900"
+                  className="w-full pl-10 pr-4 py-3.5 text-3xl font-mono font-bold tabular-nums rounded-xl bg-slate-50 border border-slate-200 outline-none focus:bg-white focus:border-slate-900 focus:ring-2 focus:ring-slate-900/10 text-[#0B1220]"
                   autoFocus
                 />
               </div>
 
-              {/* Merchant Name */}
+              {/* Account Selectors based on Mode */}
+              {mode === 'TRANSFER' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                      From Account
+                    </label>
+                    <select
+                      value={sourceAccountId}
+                      onChange={(e) => setSourceAccountId(e.target.value)}
+                      className={inputCls}
+                      required
+                    >
+                      <option value="">Select Source</option>
+                      {accounts.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.bank_name} ({acc.account_number_mask})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                      To Account
+                    </label>
+                    <select
+                      value={destAccountId}
+                      onChange={(e) => setDestAccountId(e.target.value)}
+                      className={inputCls}
+                      required
+                    >
+                      <option value="">Select Destination</option>
+                      {accounts
+                        .filter((a) => a.id !== sourceAccountId)
+                        .map((acc) => (
+                          <option key={acc.id} value={acc.id}>
+                            {acc.bank_name} ({acc.account_number_mask})
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                </div>
+              ) : mode === 'CC_BILL_PAYMENT' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                      Pay From Bank
+                    </label>
+                    <select
+                      value={sourceAccountId}
+                      onChange={(e) => setSourceAccountId(e.target.value)}
+                      className={inputCls}
+                      required
+                    >
+                      <option value="">Select Bank Account</option>
+                      {bankAccounts.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.bank_name} ({acc.account_number_mask})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                      Credit Card
+                    </label>
+                    <select
+                      value={destAccountId}
+                      onChange={(e) => setDestAccountId(e.target.value)}
+                      className={inputCls}
+                    >
+                      <option value="">External / Unlinked Card</option>
+                      {creditCards.map((card) => (
+                        <option key={card.id} value={card.id}>
+                          {card.bank_name} ({card.account_number_mask})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                      Category
+                    </label>
+                    <select
+                      value={categoryId}
+                      onChange={(e) => setCategoryId(e.target.value)}
+                      className={inputCls}
+                    >
+                      <option value="">Uncategorized</option>
+                      {matchingCategories.map((cat) => (
+                        <option key={cat.id} value={cat.id}>
+                          {cat.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                      Account
+                    </label>
+                    <select
+                      value={sourceAccountId}
+                      onChange={(e) => setSourceAccountId(e.target.value)}
+                      className={inputCls}
+                    >
+                      <option value="">Unassigned</option>
+                      {accounts.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.bank_name} ({acc.account_number_mask})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              {/* Merchant / Description */}
               <div>
-                <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
-                  Merchant
+                <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                  {mode === 'TRANSFER'
+                    ? 'Transfer Label (Optional)'
+                    : mode === 'CC_BILL_PAYMENT'
+                    ? 'Card / Bill Description'
+                    : mode === 'INCOME'
+                    ? 'Source / Payer'
+                    : 'Merchant / Description'}
                 </label>
                 <input
                   type="text"
-                  required
-                  placeholder={direction === 'DEBIT' ? 'e.g. Swiggy, Uber, Amazon' : 'e.g. Salary, Refund'}
+                  required={mode === 'EXPENSE' || mode === 'INCOME'}
+                  placeholder={
+                    mode === 'TRANSFER'
+                      ? 'e.g. Monthly savings transfer'
+                      : mode === 'CC_BILL_PAYMENT'
+                      ? 'e.g. HDFC Millennia Card Bill'
+                      : mode === 'INCOME'
+                      ? 'e.g. Salary, Freelance, Dividend'
+                      : 'e.g. Swiggy, Amazon, Uber'
+                  }
                   value={merchant}
                   onChange={(e) => setMerchant(e.target.value)}
                   className={inputCls}
                 />
               </div>
 
-              {/* Category Dropdown (with colored dots) & Account Dropdown */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="relative">
-                  <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
-                    Category
+              {/* Payment Mode & Date */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                    Mode
                   </label>
-                  <button
-                    type="button"
-                    onClick={() => setIsCatDropdownOpen((v) => !v)}
-                    className={`${inputCls} flex items-center justify-between gap-2 text-left`}
-                  >
-                    <span className="flex items-center gap-2 truncate">
-                      <span
-                        className="w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: selectedCategory?.color || '#94A3B8' }}
-                      />
-                      <span className="truncate">{selectedCategory?.name || 'Uncategorized'}</span>
-                    </span>
-                    <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-                  </button>
-
-                  {isCatDropdownOpen && (
-                    <div className="absolute z-20 mt-1 w-full max-h-48 overflow-y-auto bg-white border border-slate-200 rounded-xl shadow-xl py-1">
+                  <div className="flex flex-wrap gap-1">
+                    {PAYMENT_MODES.map((m) => (
                       <button
                         type="button"
-                        onClick={() => {
-                          setCategoryId('');
-                          setIsCatDropdownOpen(false);
-                        }}
-                        className="w-full px-3 py-2.5 text-left text-xs font-medium text-slate-600 hover:bg-slate-50 flex items-center gap-2"
+                        key={m.value}
+                        onClick={() => setPaymentMode(m.value)}
+                        className={`px-2.5 py-2 rounded-lg text-[11px] font-semibold transition-colors ${
+                          paymentMode === m.value
+                            ? 'bg-[#0F172A] text-white'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        }`}
                       >
-                        <span className="w-2.5 h-2.5 rounded-full bg-slate-300" />
-                        <span>Uncategorized</span>
+                        {m.label}
                       </button>
-                      {matchingCategories.map((cat) => (
-                        <button
-                          type="button"
-                          key={cat.id}
-                          onClick={() => {
-                            setCategoryId(cat.id);
-                            setIsCatDropdownOpen(false);
-                          }}
-                          className={`w-full px-3 py-2.5 text-left text-xs font-medium hover:bg-blue-50 flex items-center gap-2 ${
-                            cat.id === categoryId ? 'bg-blue-50 text-blue-700 font-bold' : 'text-slate-800'
-                          }`}
-                        >
-                          <span
-                            className="w-2.5 h-2.5 rounded-full shrink-0"
-                            style={{ backgroundColor: cat.color }}
-                          />
-                          <span className="truncate">{cat.name}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
+                    ))}
+                  </div>
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
-                    Account
+                  <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                    Date &amp; Time
                   </label>
-                  <select
-                    value={accountId}
-                    onChange={(e) => setAccountId(e.target.value)}
+                  <input
+                    type="datetime-local"
+                    value={transactionDate}
+                    onChange={(e) => setTransactionDate(e.target.value)}
                     className={inputCls}
-                  >
-                    <option value="">No Account</option>
-                    {accounts.map((acc) => (
-                      <option key={acc.id} value={acc.id}>
-                        {acc.bank_name} ({acc.account_number_mask})
-                      </option>
-                    ))}
-                  </select>
+                  />
                 </div>
               </div>
 
-              {/* Payment Mode Chips */}
-              <div>
-                <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
-                  Payment Mode
-                </label>
-                <div className="flex flex-wrap gap-1.5">
-                  {PAYMENT_MODES.map((m) => (
-                    <button
-                      type="button"
-                      key={m.value}
-                      onClick={() => setPaymentMode(m.value)}
-                      className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-all min-h-[40px] ${
-                        paymentMode === m.value
-                          ? 'bg-blue-600 text-white shadow-sm'
-                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                      }`}
-                    >
-                      {m.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Date */}
-              <div>
-                <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
-                  Date &amp; Time
-                </label>
-                <input
-                  type="datetime-local"
-                  value={transactionDate}
-                  onChange={(e) => setTransactionDate(e.target.value)}
-                  className={inputCls}
-                />
-              </div>
-
-              {/* Expandable Notes */}
               {!showNotes ? (
                 <button
                   type="button"
                   onClick={() => setShowNotes(true)}
-                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-600 hover:text-blue-700 py-1"
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-[#0B1220]"
                 >
                   <StickyNote className="w-3.5 h-3.5" />
-                  <span>+ Add note (optional)</span>
+                  <span>+ Add note</span>
                 </button>
               ) : (
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
+                  <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
                     Notes
                   </label>
                   <input
                     type="text"
-                    placeholder="Add a note..."
+                    placeholder="Optional memo..."
                     value={notes}
                     onChange={(e) => setNotes(e.target.value)}
                     className={inputCls}
-                    autoFocus
                   />
                 </div>
               )}
 
-              {/* Submit */}
               <button
                 type="submit"
                 disabled={isSubmitting}
-                className="w-full py-3.5 rounded-xl text-sm font-semibold bg-blue-600 text-white shadow-lg shadow-blue-500/25 hover:bg-blue-700 active:scale-[0.99] transition-all disabled:opacity-50 min-h-[48px]"
+                className="w-full h-12 rounded-xl text-sm font-semibold bg-[#0F172A] text-white hover:bg-slate-800 active:scale-[0.99] transition-all disabled:opacity-50"
               >
-                {isSubmitting ? 'Saving...' : 'Save Transaction'}
+                {isSubmitting ? 'Recording...' : modeMeta[mode].title}
               </button>
             </form>
           </>

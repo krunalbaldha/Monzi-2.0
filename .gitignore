@@ -5,6 +5,7 @@ node_modules
 
 # Testing
 /coverage
+.tmp-tests/
 
 # Next.js
 /.next/
@@ -37,6 +38,8 @@ supabase/backups/
 *.iml
 .gradle
 **/.gradle/
+**/.gradle_user/
+.gradle_user/
 /local.properties
 /.idea/
 .idea/

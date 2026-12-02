@@ -1,11 +1,13 @@
 import { NextResponse } from 'next/server';
 import { supabase, isSupabaseConfigured, getErrorMessage } from '@/lib/supabase';
+import { APP_VERSION } from '@/lib/version';
 
 export async function GET() {
   if (!isSupabaseConfigured) {
     return NextResponse.json({
       status: 'unconfigured',
       configured: false,
+      version: APP_VERSION,
       message: 'Supabase URL or Anon key is missing in environment variables',
     });
   }
@@ -24,6 +26,7 @@ export async function GET() {
         {
           status: 'error',
           configured: true,
+          version: APP_VERSION,
           latencyMs,
           error: error.message,
           timestamp: new Date().toISOString(),
@@ -35,6 +38,7 @@ export async function GET() {
     return NextResponse.json({
       status: 'connected',
       configured: true,
+      version: APP_VERSION,
       latencyMs,
       timestamp: new Date().toISOString(),
     });
@@ -43,6 +47,7 @@ export async function GET() {
       {
         status: 'error',
         configured: true,
+        version: APP_VERSION,
         latencyMs: Date.now() - start,
         error: getErrorMessage(err),
         timestamp: new Date().toISOString(),

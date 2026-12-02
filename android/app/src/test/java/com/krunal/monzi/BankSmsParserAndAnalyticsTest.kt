@@ -62,8 +62,8 @@ class BankSmsParserAndAnalyticsTest {
     fun analyticsExcludesSelfTransfersAndComputesNetWorth() {
         val now = System.currentTimeMillis()
         val accounts = listOf(
-            AccountEntity("a1", "u1", "HDFC Bank", "XX8421", "SAVINGS", currentBalance = 50000.0),
-            AccountEntity("a2", "u1", "ICICI Bank", "XX9900", "CREDIT_CARD", currentBalance = 10000.0)
+            AccountEntity("a1", "u1", "HDFC Bank", "XX8421", "SAVINGS", openingBalance = 1500.0, currentBalance = 50000.0),
+            AccountEntity("a2", "u1", "ICICI Bank", "XX9900", "CREDIT_CARD", openingBalance = 10000.0, currentBalance = 10000.0)
         )
         val txns = listOf(
             TransactionEntity(
@@ -101,7 +101,7 @@ class BankSmsParserAndAnalyticsTest {
     fun dashboardSparklineAndOneYearPeriodComputeFromRealData() {
         val now = System.currentTimeMillis()
         val accounts = listOf(
-            AccountEntity("a1", "u1", "SBI", "XX1001", "SAVINGS", currentBalance = 30000.0)
+            AccountEntity("a1", "u1", "SBI", "XX1001", "SAVINGS", openingBalance = 22000.0, currentBalance = 30000.0)
         )
         val txns = listOf(
             TransactionEntity(

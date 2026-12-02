@@ -7,6 +7,12 @@ import {
   SCHEMA_MIGRATION_MESSAGE,
   getErrorMessage,
 } from '@/lib/supabase';
+import { round2 } from '@/lib/financeEngine';
+import {
+  detectAndLinkTransferPair,
+  syncAccountBalanceFromLedger,
+} from '@/lib/serverLedger';
+import type { Transaction } from '@/lib/types';
 
 export async function GET(req: NextRequest) {
   if (!isSupabaseConfigured) {
@@ -27,18 +33,31 @@ export async function GET(req: NextRequest) {
   const to = searchParams.get('to');
   const sort = searchParams.get('sort') || 'date_desc';
   const search = searchParams.get('search');
+
+  const pageParam = searchParams.get('page');
+  const pageSizeParam = searchParams.get('pageSize');
   const limitParam = searchParams.get('limit');
+
+  const usePagination = Boolean(pageParam || pageSizeParam);
+  const page = Math.max(1, parseInt(pageParam || '1', 10) || 1);
+  const pageSize = Math.min(200, Math.max(1, parseInt(pageSizeParam || '50', 10) || 50));
   const parsedLimit = limitParam ? parseInt(limitParam, 10) : 200;
   const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 5000) : 200;
 
   try {
     let query = auth.supabase
       .from('transactions')
-      .select('*, accounts(*), categories(*)')
+      .select('*, accounts(id, bank_name, account_number_mask, account_type), categories(id, name, color, icon)', {
+        count: usePagination ? 'exact' : undefined,
+      })
       .eq('user_id', auth.user.id);
 
     if (type && type !== 'ALL') {
-      query = query.eq('transaction_type', type);
+      if (type === 'EXPENSE') {
+        query = query.in('transaction_type', ['EXPENSE', 'CC_PURCHASE', 'BANK_CHARGES', 'ATM_WITHDRAWAL']);
+      } else {
+        query = query.eq('transaction_type', type);
+      }
     }
     if (direction && (direction === 'CREDIT' || direction === 'DEBIT')) {
       query = query.eq('direction', direction);
@@ -71,13 +90,24 @@ export async function GET(req: NextRequest) {
     } else {
       query = query.order('transaction_date', { ascending: false });
     }
-    query = query.limit(limit);
 
-    const { data, error } = await query;
+    if (usePagination) {
+      const rangeStart = (page - 1) * pageSize;
+      const rangeEnd = rangeStart + pageSize - 1;
+      query = query.range(rangeStart, rangeEnd);
+    } else {
+      query = query.limit(limit);
+    }
+
+    const { data, error, count } = await query;
     if (error) {
       if (isUndefinedColumnError(error)) {
         return NextResponse.json({
           transactions: [],
+          totalCount: 0,
+          page,
+          pageSize,
+          totalPages: 0,
           source: 'schema_migration_required',
           schema_migration_required: true,
           message: SCHEMA_MIGRATION_MESSAGE,
@@ -86,11 +116,21 @@ export async function GET(req: NextRequest) {
       throw error;
     }
 
-    return NextResponse.json({ transactions: data || [], source: 'supabase' });
+    const totalCount = typeof count === 'number' ? count : (data || []).length;
+    const totalPages = usePagination ? Math.max(1, Math.ceil(totalCount / pageSize)) : 1;
+
+    return NextResponse.json({
+      transactions: data || [],
+      totalCount,
+      page,
+      pageSize,
+      totalPages,
+      source: 'supabase',
+    });
   } catch (err: unknown) {
     console.error('Transactions query error:', err);
     return NextResponse.json(
-      { transactions: [], source: 'supabase_error', error: getErrorMessage(err) },
+      { transactions: [], totalCount: 0, source: 'supabase_error', error: getErrorMessage(err) },
       { status: 500 }
     );
   }
@@ -114,36 +154,200 @@ export async function POST(req: NextRequest) {
       transaction_type,
       merchant,
       account_id,
+      source_account_id,
+      destination_account_id,
       category_id,
       payment_mode,
       reference_id,
       notes,
       transaction_date,
+      idempotency_key,
+      client_tx_id,
     } = body;
 
-    const numAmount = parseFloat(amount);
-    if (!numAmount || isNaN(numAmount) || numAmount <= 0) {
+    const numAmount = round2(parseFloat(amount));
+    if (!numAmount || Number.isNaN(numAmount) || numAmount <= 0) {
       return NextResponse.json({ error: 'Invalid amount' }, { status: 400 });
     }
 
-    const txDirection = direction === 'CREDIT' ? 'CREDIT' : 'DEBIT';
-    const txType =
-      transaction_type || (txDirection === 'CREDIT' ? 'INCOME' : 'EXPENSE');
     const txDate = transaction_date
       ? new Date(transaction_date).toISOString()
       : new Date().toISOString();
-    const ref = reference_id || `MANUAL_${Date.now()}`;
-    const fingerprint = crypto
-      .createHash('sha256')
-      .update(`${auth.user.id}_${txDate}_${numAmount}_${txDirection}_${ref}_${crypto.randomUUID()}`)
-      .digest('hex');
+    const reqIdempotencyKey = (idempotency_key || client_tx_id || '').trim() || null;
 
-    // Verify account ownership if account_id is specified
-    if (account_id) {
+    // 0. Idempotency protection against retries / double-clicks
+    if (reqIdempotencyKey) {
+      const { data: existingByKey } = await auth.supabase
+        .from('transactions')
+        .select('*, accounts(id, bank_name, account_number_mask, account_type), categories(id, name, color, icon)')
+        .eq('user_id', auth.user.id)
+        .eq('idempotency_key', reqIdempotencyKey)
+        .maybeSingle();
+
+      if (existingByKey) {
+        return NextResponse.json({
+          success: true,
+          duplicate: true,
+          transaction: existingByKey,
+        });
+      }
+    }
+
+    const resolvedSourceId = source_account_id || account_id || null;
+    const requestedType = String(transaction_type || '').toUpperCase();
+
+    // ── CASE A: ATOMIC INTERNAL BANK TRANSFER (Source -> Destination) ──────
+    if (requestedType === 'TRANSFER' && resolvedSourceId && destination_account_id) {
+      if (resolvedSourceId === destination_account_id) {
+        return NextResponse.json(
+          { error: 'Source and destination accounts must be different' },
+          { status: 400 }
+        );
+      }
+
+      const { data: ownedAccs } = await auth.supabase
+        .from('accounts')
+        .select('id, bank_name, account_number_mask, account_type')
+        .eq('user_id', auth.user.id)
+        .in('id', [resolvedSourceId, destination_account_id]);
+
+      const srcAcc = ownedAccs?.find((a) => a.id === resolvedSourceId);
+      const dstAcc = ownedAccs?.find((a) => a.id === destination_account_id);
+      if (!srcAcc || !dstAcc) {
+        return NextResponse.json({ error: 'Selected accounts not found' }, { status: 404 });
+      }
+
+      const ref = reference_id || `TRF_${Date.now()}`;
+      const groupId = crypto.randomUUID();
+      const baseFp = `${auth.user.id}_${txDate}_${numAmount}_${ref}_${groupId}`;
+      const fpDebit = crypto.createHash('sha256').update(`${baseFp}_DEBIT`).digest('hex');
+      const fpCredit = crypto.createHash('sha256').update(`${baseFp}_CREDIT`).digest('hex');
+
+      const isBankToCard = dstAcc.account_type === 'CREDIT_CARD';
+      const entryType = isBankToCard ? 'CC_BILL_PAYMENT' : 'TRANSFER';
+      const transferType = isBankToCard ? 'BANK_TO_CARD' : 'BANK_TO_BANK';
+      const mode = payment_mode || 'UPI';
+
+      const debitPayload: Record<string, unknown> = {
+        user_id: auth.user.id,
+        account_id: srcAcc.id,
+        category_id: category_id || null,
+        amount: numAmount,
+        direction: 'DEBIT',
+        transaction_type: entryType,
+        merchant:
+          merchant?.trim() ||
+          (isBankToCard
+            ? `CC Bill Pay → ${dstAcc.bank_name}`
+            : `Transfer → ${dstAcc.bank_name}`),
+        payment_mode: mode,
+        reference_id: ref,
+        sms_fingerprint: fpDebit,
+        is_self_transfer: true,
+        is_excluded_from_totals: true,
+        transfer_status: 'MATCHED_TRANSFER',
+        transfer_group_id: groupId,
+        idempotency_key: reqIdempotencyKey ? `${reqIdempotencyKey}:DEBIT` : null,
+        transaction_source: 'MANUAL',
+        notes: notes || null,
+        transaction_date: txDate,
+      };
+
+      const creditPayload: Record<string, unknown> = {
+        user_id: auth.user.id,
+        account_id: dstAcc.id,
+        category_id: category_id || null,
+        amount: numAmount,
+        direction: 'CREDIT',
+        transaction_type: entryType,
+        merchant:
+          merchant?.trim() ||
+          (isBankToCard
+            ? `Payment from ${srcAcc.bank_name}`
+            : `Transfer ← ${srcAcc.bank_name}`),
+        payment_mode: mode,
+        reference_id: ref,
+        sms_fingerprint: fpCredit,
+        is_self_transfer: true,
+        is_excluded_from_totals: true,
+        transfer_status: 'MATCHED_TRANSFER',
+        transfer_group_id: groupId,
+        idempotency_key: reqIdempotencyKey ? `${reqIdempotencyKey}:CREDIT` : null,
+        transaction_source: 'MANUAL',
+        notes: notes || null,
+        transaction_date: txDate,
+      };
+
+      const { data: debitTx, error: dErr } = await auth.supabase
+        .from('transactions')
+        .insert(debitPayload)
+        .select('*, accounts(id, bank_name, account_number_mask, account_type), categories(id, name, color, icon)')
+        .single();
+      if (dErr) throw dErr;
+
+      const { data: creditTx, error: cErr } = await auth.supabase
+        .from('transactions')
+        .insert({ ...creditPayload, linked_transaction_id: debitTx.id })
+        .select('*, accounts(id, bank_name, account_number_mask, account_type), categories(id, name, color, icon)')
+        .single();
+      if (cErr) throw cErr;
+
+      await auth.supabase
+        .from('transactions')
+        .update({ linked_transaction_id: creditTx.id })
+        .eq('id', debitTx.id)
+        .eq('user_id', auth.user.id);
+
+      try {
+        await auth.supabase.from('transfers').insert({
+          user_id: auth.user.id,
+          source_account_id: srcAcc.id,
+          destination_account_id: dstAcc.id,
+          debit_transaction_id: debitTx.id,
+          credit_transaction_id: creditTx.id,
+          amount: numAmount,
+          transfer_type: transferType,
+          status: 'MATCHED_TRANSFER',
+          reference_id: ref,
+          transfer_date: txDate,
+        });
+        if (isBankToCard) {
+          await auth.supabase.from('credit_card_payments').insert({
+            user_id: auth.user.id,
+            card_account_id: dstAcc.id,
+            source_account_id: srcAcc.id,
+            transaction_id: debitTx.id,
+            amount: numAmount,
+            payment_date: txDate,
+          });
+        }
+      } catch {
+        // Optional audit tables on pre-004 schemas
+      }
+
+      await Promise.all([
+        syncAccountBalanceFromLedger(auth.supabase, auth.user.id, srcAcc.id),
+        syncAccountBalanceFromLedger(auth.supabase, auth.user.id, dstAcc.id),
+      ]);
+
+      return NextResponse.json({
+        success: true,
+        transaction: { ...debitTx, linked_transaction_id: creditTx.id },
+        linked_transaction: creditTx,
+      });
+    }
+
+    // ── CASE B: STANDARD / EXTERNAL CC BILL PAYMENT / SINGLE ENTRY ────────
+    const txDirection = direction === 'CREDIT' ? 'CREDIT' : 'DEBIT';
+    let txType =
+      requestedType || (txDirection === 'CREDIT' ? 'INCOME' : 'EXPENSE');
+
+    let targetAccType: string | null = null;
+    if (resolvedSourceId) {
       const { data: ownedAcc, error: accCheckErr } = await auth.supabase
         .from('accounts')
-        .select('id')
-        .eq('id', account_id)
+        .select('id, account_type, bank_name')
+        .eq('id', resolvedSourceId)
         .eq('user_id', auth.user.id)
         .single();
 
@@ -156,30 +360,208 @@ export async function POST(req: NextRequest) {
       if (!ownedAcc) {
         return NextResponse.json({ error: 'Account not found' }, { status: 404 });
       }
+      targetAccType = ownedAcc.account_type;
+      if (targetAccType === 'CREDIT_CARD' && txType === 'EXPENSE' && txDirection === 'DEBIT') {
+        txType = 'CC_PURCHASE';
+      }
     }
 
-    const isExcluded = txType === 'TRANSFER' || txType === 'CC_BILL_PAYMENT';
+    // If CC_BILL_PAYMENT has a destination_account_id (Credit Card), handle as linked pair above
+    if (txType === 'CC_BILL_PAYMENT' && resolvedSourceId && destination_account_id) {
+      const { data: dstCard } = await auth.supabase
+        .from('accounts')
+        .select('id, bank_name, account_type')
+        .eq('id', destination_account_id)
+        .eq('user_id', auth.user.id)
+        .maybeSingle();
 
-    // 1. Insert transaction scoped to authenticated user
-    const { data: newTx, error: txError } = await auth.supabase
+      if (dstCard) {
+        const ref = reference_id || `CCPAY_${Date.now()}`;
+        const groupId = crypto.randomUUID();
+        const fpDebit = crypto
+          .createHash('sha256')
+          .update(`${auth.user.id}_${txDate}_${numAmount}_${ref}_${groupId}_D`)
+          .digest('hex');
+        const fpCredit = crypto
+          .createHash('sha256')
+          .update(`${auth.user.id}_${txDate}_${numAmount}_${ref}_${groupId}_C`)
+          .digest('hex');
+
+        const { data: debitTx, error: dErr } = await auth.supabase
+          .from('transactions')
+          .insert({
+            user_id: auth.user.id,
+            account_id: resolvedSourceId,
+            category_id: category_id || null,
+            amount: numAmount,
+            direction: 'DEBIT',
+            transaction_type: 'CC_BILL_PAYMENT',
+            merchant: merchant?.trim() || `${dstCard.bank_name} Credit Card Bill`,
+            payment_mode: payment_mode || 'UPI',
+            reference_id: ref,
+            sms_fingerprint: fpDebit,
+            is_self_transfer: true,
+            is_excluded_from_totals: true,
+            transfer_status: 'MATCHED_TRANSFER',
+            transfer_group_id: groupId,
+            idempotency_key: reqIdempotencyKey ? `${reqIdempotencyKey}:DEBIT` : null,
+            transaction_source: 'MANUAL',
+            notes: notes || null,
+            transaction_date: txDate,
+          })
+          .select('*, accounts(id, bank_name, account_number_mask, account_type), categories(id, name, color, icon)')
+          .single();
+        if (dErr) throw dErr;
+
+        const { data: creditTx, error: cErr } = await auth.supabase
+          .from('transactions')
+          .insert({
+            user_id: auth.user.id,
+            account_id: dstCard.id,
+            category_id: category_id || null,
+            amount: numAmount,
+            direction: 'CREDIT',
+            transaction_type: 'CC_BILL_PAYMENT',
+            merchant: merchant?.trim() || `Credit Card Bill Payment`,
+            payment_mode: payment_mode || 'UPI',
+            reference_id: ref,
+            sms_fingerprint: fpCredit,
+            is_self_transfer: true,
+            is_excluded_from_totals: true,
+            transfer_status: 'MATCHED_TRANSFER',
+            linked_transaction_id: debitTx.id,
+            transfer_group_id: groupId,
+            idempotency_key: reqIdempotencyKey ? `${reqIdempotencyKey}:CREDIT` : null,
+            transaction_source: 'MANUAL',
+            notes: notes || null,
+            transaction_date: txDate,
+          })
+          .select('*, accounts(id, bank_name, account_number_mask, account_type), categories(id, name, color, icon)')
+          .single();
+        if (cErr) throw cErr;
+
+        await auth.supabase
+          .from('transactions')
+          .update({ linked_transaction_id: creditTx.id })
+          .eq('id', debitTx.id)
+          .eq('user_id', auth.user.id);
+
+        try {
+          await auth.supabase.from('credit_card_payments').insert({
+            user_id: auth.user.id,
+            card_account_id: dstCard.id,
+            source_account_id: resolvedSourceId,
+            transaction_id: debitTx.id,
+            amount: numAmount,
+            payment_date: txDate,
+          });
+        } catch {
+          // optional table
+        }
+
+        await Promise.all([
+          syncAccountBalanceFromLedger(auth.supabase, auth.user.id, resolvedSourceId),
+          syncAccountBalanceFromLedger(auth.supabase, auth.user.id, dstCard.id),
+        ]);
+
+        return NextResponse.json({
+          success: true,
+          transaction: { ...debitTx, linked_transaction_id: creditTx.id },
+          linked_transaction: creditTx,
+        });
+      }
+    }
+
+    const ref = reference_id || `MANUAL_${Date.now()}`;
+    // Deterministic fingerprint when idempotency_key or explicit ref is given
+    const fpSeed = reqIdempotencyKey
+      ? `${auth.user.id}_IDEM_${reqIdempotencyKey}`
+      : `${auth.user.id}_${txDate}_${numAmount}_${txDirection}_${ref}_${crypto.randomUUID()}`;
+    const fingerprint = crypto.createHash('sha256').update(fpSeed).digest('hex');
+
+    const isSelfTransfer = txType === 'TRANSFER' || txType === 'CC_BILL_PAYMENT';
+    const isRefund = txType === 'REFUND' || txType === 'REVERSAL';
+    const isExcluded =
+      isSelfTransfer ||
+      txType === 'LOAN_DISBURSAL' ||
+      txType === 'INVESTMENT' ||
+      txType === 'ATM_WITHDRAWAL' ||
+      txType === 'CASH_WITHDRAWAL' ||
+      txType === 'CASH_DEPOSIT' ||
+      txType === 'CASHBACK';
+    const defaultMerchant =
+      txType === 'CC_BILL_PAYMENT'
+        ? 'Credit Card Bill Payment'
+        : txType === 'TRANSFER'
+        ? 'Internal Bank Transfer'
+        : txDirection === 'CREDIT'
+        ? 'Manual Credit'
+        : 'Manual Expense';
+
+    // Duplicate check ONLY when an explicit bank reference_id is reused on same account/direction/amount
+    // (Never silently drop genuine rapid manual transactions without matching ref or idempotency_key)
+    if (!body.allow_duplicate && reference_id && reference_id.trim().length >= 6) {
+      let refQuery = auth.supabase
+        .from('transactions')
+        .select('id, merchant, amount, transaction_date')
+        .eq('user_id', auth.user.id)
+        .eq('reference_id', reference_id.trim())
+        .eq('amount', numAmount)
+        .eq('direction', txDirection)
+        .neq('transaction_status', 'FAILED');
+
+      if (resolvedSourceId) refQuery = refQuery.eq('account_id', resolvedSourceId);
+      const { data: possibleDup } = await refQuery.limit(1).maybeSingle();
+      if (possibleDup) {
+        return NextResponse.json({
+          success: true,
+          duplicate: true,
+          reason: 'Transaction with this reference ID already exists',
+          transaction: possibleDup,
+        });
+      }
+    }
+
+    const insertPayload: Record<string, unknown> = {
+      user_id: auth.user.id,
+      amount: numAmount,
+      direction: txDirection,
+      transaction_type: txType,
+      merchant: (merchant || defaultMerchant).trim(),
+      account_id: resolvedSourceId,
+      category_id: category_id || null,
+      payment_mode: payment_mode || 'MANUAL',
+      reference_id: ref,
+      sms_fingerprint: fingerprint,
+      is_self_transfer: isSelfTransfer,
+      is_refund: isRefund,
+      is_excluded_from_totals: isExcluded,
+      idempotency_key: reqIdempotencyKey,
+      transaction_source: 'MANUAL',
+      notes: notes || null,
+      transaction_date: txDate,
+    };
+
+    let { data: newTx, error: txError } = await auth.supabase
       .from('transactions')
-      .insert({
-        user_id: auth.user.id,
-        amount: numAmount,
-        direction: txDirection,
-        transaction_type: txType,
-        merchant: merchant || (txDirection === 'CREDIT' ? 'Manual Credit' : 'Manual Expense'),
-        account_id: account_id || null,
-        category_id: category_id || null,
-        payment_mode: payment_mode || 'MANUAL',
-        reference_id: ref,
-        sms_fingerprint: fingerprint,
-        is_excluded_from_totals: isExcluded,
-        notes: notes || null,
-        transaction_date: txDate,
-      })
-      .select('*, accounts(*), categories(*)')
+      .insert(insertPayload)
+      .select('*, accounts(id, bank_name, account_number_mask, account_type), categories(id, name, color, icon)')
       .single();
+
+    if (txError && isUndefinedColumnError(txError)) {
+      // Fallback for pre-006 schema
+      const legacyPayload = { ...insertPayload };
+      delete legacyPayload.is_self_transfer;
+      delete legacyPayload.is_refund;
+      delete legacyPayload.idempotency_key;
+      const retry = await auth.supabase
+        .from('transactions')
+        .insert(legacyPayload)
+        .select('*, accounts(id, bank_name, account_number_mask, account_type), categories(id, name, color, icon)')
+        .single();
+      newTx = retry.data;
+      txError = retry.error;
+    }
 
     if (txError) {
       if (isUndefinedColumnError(txError)) {
@@ -191,31 +573,13 @@ export async function POST(req: NextRequest) {
       throw txError;
     }
 
-    // 2. If account_id is present, update user's account current balance respecting Credit Card polarity
-    if (account_id) {
-      const { data: acc } = await auth.supabase
-        .from('accounts')
-        .select('current_balance, account_type')
-        .eq('id', account_id)
-        .eq('user_id', auth.user.id)
-        .single();
+    // Attempt automatic cross-account transfer linking if single leg matched another account
+    if (newTx && resolvedSourceId && txType !== 'CC_BILL_PAYMENT') {
+      await detectAndLinkTransferPair(auth.supabase, auth.user.id, newTx as Transaction);
+    }
 
-      if (acc) {
-        const cur = Number(acc.current_balance) || 0;
-        const newBal =
-          acc.account_type === 'CREDIT_CARD'
-            ? txDirection === 'DEBIT'
-              ? cur + numAmount
-              : Math.max(0, cur - numAmount)
-            : txDirection === 'CREDIT'
-            ? cur + numAmount
-            : cur - numAmount;
-        await auth.supabase
-          .from('accounts')
-          .update({ current_balance: newBal, updated_at: new Date().toISOString() })
-          .eq('id', account_id)
-          .eq('user_id', auth.user.id);
-      }
+    if (resolvedSourceId) {
+      await syncAccountBalanceFromLedger(auth.supabase, auth.user.id, resolvedSourceId);
     }
 
     return NextResponse.json({ success: true, transaction: newTx });
@@ -255,7 +619,7 @@ export async function PATCH(req: NextRequest) {
 
     const { data: existingTx } = await auth.supabase
       .from('transactions')
-      .select('amount, direction, account_id')
+      .select('amount, direction, account_id, linked_transaction_id, transaction_type')
       .eq('id', id)
       .eq('user_id', auth.user.id)
       .single();
@@ -266,18 +630,22 @@ export async function PATCH(req: NextRequest) {
     if (merchant !== undefined) updates.merchant = merchant;
     if (transaction_date !== undefined) {
       const parsedDate = new Date(transaction_date);
-      if (!isNaN(parsedDate.getTime())) updates.transaction_date = parsedDate.toISOString();
+      if (!Number.isNaN(parsedDate.getTime())) updates.transaction_date = parsedDate.toISOString();
     }
     if (transaction_type !== undefined) {
       updates.transaction_type = transaction_type;
       updates.is_excluded_from_totals =
         transaction_type === 'TRANSFER' || transaction_type === 'CC_BILL_PAYMENT';
-      updates.is_self_transfer = transaction_type === 'TRANSFER';
+      updates.is_self_transfer =
+        transaction_type === 'TRANSFER' || transaction_type === 'CC_BILL_PAYMENT';
       updates.is_refund = transaction_type === 'REFUND' || transaction_type === 'REVERSAL';
+      if (transaction_type !== 'TRANSFER' && transaction_type !== 'CC_BILL_PAYMENT') {
+        updates.transfer_status = 'NOT_A_TRANSFER';
+      }
     }
-    const nextAmount = amount !== undefined ? Number(amount) : undefined;
+    const nextAmount = amount !== undefined ? round2(Number(amount)) : undefined;
     if (nextAmount !== undefined) {
-      if (!nextAmount || isNaN(nextAmount) || nextAmount <= 0) {
+      if (!nextAmount || Number.isNaN(nextAmount) || nextAmount <= 0) {
         return NextResponse.json({ error: 'Invalid amount' }, { status: 400 });
       }
       updates.amount = nextAmount;
@@ -287,73 +655,29 @@ export async function PATCH(req: NextRequest) {
     if (nextDirection !== undefined) updates.direction = nextDirection;
     if (account_id !== undefined) updates.account_id = account_id || null;
 
-    if (existingTx) {
-      const oldAmt = Number(existingTx.amount) || 0;
-      const oldDir = existingTx.direction as string;
-      const oldAccId = existingTx.account_id as string | null;
-      const finalAmt = nextAmount ?? oldAmt;
-      const finalDir = nextDirection ?? oldDir;
-      const finalAccId = account_id !== undefined ? (account_id || null) : oldAccId;
-
-      if (finalAmt !== oldAmt || finalDir !== oldDir || finalAccId !== oldAccId) {
-        if (oldAccId) {
-          const { data: oldAcc } = await auth.supabase
-            .from('accounts')
-            .select('current_balance, account_type')
-            .eq('id', oldAccId)
-            .eq('user_id', auth.user.id)
-            .single();
-          if (oldAcc) {
-            const cur = Number(oldAcc.current_balance) || 0;
-            const reverted =
-              oldAcc.account_type === 'CREDIT_CARD'
-                ? oldDir === 'DEBIT'
-                  ? Math.max(0, cur - oldAmt)
-                  : cur + oldAmt
-                : oldDir === 'DEBIT'
-                ? cur + oldAmt
-                : cur - oldAmt;
-            await auth.supabase
-              .from('accounts')
-              .update({ current_balance: reverted, updated_at: new Date().toISOString() })
-              .eq('id', oldAccId)
-              .eq('user_id', auth.user.id);
-          }
-        }
-        if (finalAccId) {
-          const { data: newAcc } = await auth.supabase
-            .from('accounts')
-            .select('current_balance, account_type')
-            .eq('id', finalAccId)
-            .eq('user_id', auth.user.id)
-            .single();
-          if (newAcc) {
-            const cur = Number(newAcc.current_balance) || 0;
-            const applied =
-              newAcc.account_type === 'CREDIT_CARD'
-                ? finalDir === 'DEBIT'
-                  ? cur + finalAmt
-                  : Math.max(0, cur - finalAmt)
-                : finalDir === 'CREDIT'
-                ? cur + finalAmt
-                : cur - finalAmt;
-            await auth.supabase
-              .from('accounts')
-              .update({ current_balance: applied, updated_at: new Date().toISOString() })
-              .eq('id', finalAccId)
-              .eq('user_id', auth.user.id);
-          }
-        }
-      }
-    }
-
-    const { data, error } = await auth.supabase
+    let { data, error } = await auth.supabase
       .from('transactions')
       .update(updates)
       .eq('id', id)
       .eq('user_id', auth.user.id)
-      .select('*, accounts(*), categories(*)')
+      .select('*, accounts(id, bank_name, account_number_mask, account_type), categories(id, name, color, icon)')
       .single();
+
+    if (error && isUndefinedColumnError(error)) {
+      const legacyUpdates = { ...updates };
+      delete legacyUpdates.is_self_transfer;
+      delete legacyUpdates.is_refund;
+      delete legacyUpdates.transfer_status;
+      const retry = await auth.supabase
+        .from('transactions')
+        .update(legacyUpdates)
+        .eq('id', id)
+        .eq('user_id', auth.user.id)
+        .select('*, accounts(id, bank_name, account_number_mask, account_type), categories(id, name, color, icon)')
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) {
       if (isUndefinedColumnError(error)) {
@@ -364,6 +688,16 @@ export async function PATCH(req: NextRequest) {
       }
       throw error;
     }
+
+    // Recalculate impacted account ledgers accurately
+    const impactedAccountIds = new Set<string>();
+    if (existingTx?.account_id) impactedAccountIds.add(existingTx.account_id);
+    if (account_id) impactedAccountIds.add(account_id);
+    await Promise.all(
+      Array.from(impactedAccountIds).map((accId) =>
+        syncAccountBalanceFromLedger(auth.supabase, auth.user.id, accId)
+      )
+    );
 
     return NextResponse.json({ success: true, transaction: data });
   } catch (err: unknown) {
@@ -384,16 +718,16 @@ export async function DELETE(req: NextRequest) {
 
   const { searchParams } = new URL(req.url);
   const id = searchParams.get('id');
+  const deleteLinked = searchParams.get('delete_linked') === 'true';
 
   if (!id) {
     return NextResponse.json({ error: 'Missing transaction id' }, { status: 400 });
   }
 
   try {
-    // 1. Fetch transaction scoped to user first to see if balance needs reverting
     const { data: tx, error: fetchErr } = await auth.supabase
       .from('transactions')
-      .select('amount, direction, account_id')
+      .select('id, account_id, linked_transaction_id')
       .eq('id', id)
       .eq('user_id', auth.user.id)
       .single();
@@ -405,30 +739,32 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    if (tx && tx.account_id) {
-      const { data: acc } = await auth.supabase
-        .from('accounts')
-        .select('current_balance, account_type')
-        .eq('id', tx.account_id)
-        .eq('user_id', auth.user.id)
-        .single();
+    const impactedAccountIds = new Set<string>();
+    if (tx?.account_id) impactedAccountIds.add(tx.account_id);
 
-      if (acc) {
-        const cur = Number(acc.current_balance) || 0;
-        const amt = Number(tx.amount) || 0;
-        const revertedBal =
-          acc.account_type === 'CREDIT_CARD'
-            ? tx.direction === 'DEBIT'
-              ? Math.max(0, cur - amt)
-              : cur + amt
-            : tx.direction === 'DEBIT'
-            ? cur + amt
-            : cur - amt;
-        await auth.supabase
-          .from('accounts')
-          .update({ current_balance: revertedBal, updated_at: new Date().toISOString() })
-          .eq('id', tx.account_id)
-          .eq('user_id', auth.user.id);
+    if (tx?.linked_transaction_id) {
+      const { data: partner } = await auth.supabase
+        .from('transactions')
+        .select('id, account_id')
+        .eq('id', tx.linked_transaction_id)
+        .eq('user_id', auth.user.id)
+        .maybeSingle();
+
+      if (partner) {
+        if (deleteLinked) {
+          if (partner.account_id) impactedAccountIds.add(partner.account_id);
+          await auth.supabase
+            .from('transactions')
+            .delete()
+            .eq('id', partner.id)
+            .eq('user_id', auth.user.id);
+        } else {
+          await auth.supabase
+            .from('transactions')
+            .update({ linked_transaction_id: null, transfer_status: 'UNMATCHED_TRANSFER' })
+            .eq('id', partner.id)
+            .eq('user_id', auth.user.id);
+        }
       }
     }
 
@@ -447,6 +783,12 @@ export async function DELETE(req: NextRequest) {
       }
       throw error;
     }
+
+    await Promise.all(
+      Array.from(impactedAccountIds).map((accId) =>
+        syncAccountBalanceFromLedger(auth.supabase, auth.user.id, accId)
+      )
+    );
 
     return NextResponse.json({ success: true });
   } catch (err: unknown) {

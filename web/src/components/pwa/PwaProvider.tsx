@@ -220,7 +220,7 @@ export function PwaProvider({ children }: { children: React.ReactNode }) {
                   New version available
                 </p>
                 <p className="text-[11px] text-slate-500 truncate">
-                  Refresh to update Monzi 2.0
+                  Refresh to update Monetra
                 </p>
               </div>
             </div>

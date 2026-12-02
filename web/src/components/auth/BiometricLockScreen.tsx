@@ -138,7 +138,7 @@ export function BiometricLockScreen() {
         <div className="flex items-center justify-between mb-6">
           <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-blue-50/90 border border-blue-100 text-blue-700 text-xs font-semibold">
             <ShieldCheck className="w-3.5 h-3.5" />
-            <span>Monzi 2.0 Vault</span>
+            <span>Monetra Vault</span>
           </div>
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-100/90 text-slate-600 text-[11px] font-medium">
             <Lock className="w-3 h-3" />

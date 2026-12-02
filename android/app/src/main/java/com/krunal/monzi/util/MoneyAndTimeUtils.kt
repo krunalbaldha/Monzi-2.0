@@ -206,6 +206,37 @@ object IstTime {
         }
         return startCal.timeInMillis to endCal.timeInMillis
     }
+
+    fun endOfDayMillis(epochMs: Long): Long {
+        return Calendar.getInstance(ZONE, Locale.US).apply {
+            timeInMillis = epochMs
+            set(Calendar.HOUR_OF_DAY, 23)
+            set(Calendar.MINUTE, 59)
+            set(Calendar.SECOND, 59)
+            set(Calendar.MILLISECOND, 999)
+        }.timeInMillis
+    }
+
+    /**
+     * Converts Material3 DateRangePicker UTC-midnight epoch millis into exact IST day boundaries
+     * (00:00:00.000+05:30 to 23:59:59.999+05:30) for the selected UTC calendar date.
+     */
+    fun utcPickerRangeToIstMillis(startUtcMs: Long, endUtcMs: Long): Pair<Long, Long> {
+        val utcZone = TimeZone.getTimeZone("UTC")
+        val sUtc = Calendar.getInstance(utcZone, Locale.US).apply { timeInMillis = startUtcMs }
+        val eUtc = Calendar.getInstance(utcZone, Locale.US).apply { timeInMillis = endUtcMs }
+        val startIst = Calendar.getInstance(ZONE, Locale.US).apply {
+            set(sUtc.get(Calendar.YEAR), sUtc.get(Calendar.MONTH), sUtc.get(Calendar.DAY_OF_MONTH), 0, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val endIst = Calendar.getInstance(ZONE, Locale.US).apply {
+            set(eUtc.get(Calendar.YEAR), eUtc.get(Calendar.MONTH), eUtc.get(Calendar.DAY_OF_MONTH), 23, 59, 59)
+            set(Calendar.MILLISECOND, 999)
+        }
+        val minStart = minOf(startIst.timeInMillis, endIst.timeInMillis)
+        val maxEnd = maxOf(startIst.timeInMillis, endIst.timeInMillis)
+        return minStart to maxEnd
+    }
 }
 
 /**

@@ -4,13 +4,14 @@ import { Providers } from '@/components/Providers';
 import { AppShell } from '@/components/layout/AppShell';
 
 export const metadata: Metadata = {
-  title: 'Monzi 2.0 – Personal Finance Intelligence',
-  description: 'Zero manual entry. Your finances, automatically understood.',
+  title: 'Monetra – Precision Personal Finance & Wealth Ledger',
+  description:
+    'Real-time personal finance intelligence. Automated bank SMS sync, internal transfer reconciliation, and verified net worth tracking.',
   manifest: '/manifest.json',
   appleWebApp: {
     capable: true,
     statusBarStyle: 'default',
-    title: 'Monzi 2.0',
+    title: 'Monetra',
   },
   icons: {
     icon: [
@@ -30,7 +31,7 @@ export const viewport: Viewport = {
   maximumScale: 1,
   userScalable: false,
   viewportFit: 'cover',
-  themeColor: '#2563EB',
+  themeColor: '#0F172A',
 };
 
 export default function RootLayout({
@@ -44,7 +45,7 @@ export default function RootLayout({
         <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
         <meta name="mobile-web-app-capable" content="yes" />
       </head>
-      <body className="min-h-full bg-gradient-to-br from-white to-[#F7F8FA] antialiased text-slate-900 overflow-x-hidden selection:bg-blue-100 selection:text-blue-900">
+      <body className="min-h-full bg-[#F6F7F9] antialiased text-[#0B1220] overflow-x-hidden selection:bg-emerald-100 selection:text-emerald-950 font-sans">
         <Providers>
           <AppShell>{children}</AppShell>
         </Providers>

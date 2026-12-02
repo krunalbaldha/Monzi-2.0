@@ -130,17 +130,17 @@ export default function SignupPage() {
 
       <div className="w-full max-w-md space-y-5 animate-slide-up">
         <div className="flex flex-col items-center text-center">
-          <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center text-white shadow-lg shadow-blue-500/30 mb-3">
-            <Sparkles className="w-7 h-7" />
+          <div className="w-12 h-12 rounded-xl bg-[#0F172A] flex items-center justify-center text-white shadow-sm mb-3">
+            <svg viewBox="0 0 24 24" fill="none" className="w-6 h-6" aria-hidden="true">
+              <path d="M4 17V7L9.5 13L15 7V17" stroke="#FFFFFF" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+              <path d="M15 11.5L19.5 7V17" stroke="#10B981" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
           </div>
           <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900">Create Account</h1>
-            <span className="text-xs font-bold px-2 py-0.5 rounded-md bg-blue-600 text-white shadow-sm shadow-blue-500/30">
-              2.0
-            </span>
+            <h1 className="text-2xl font-extrabold tracking-tight text-[#0B1220]">Create Monetra Account</h1>
           </div>
           <p className="text-sm font-medium text-slate-500 mt-1">
-            Private, encrypted personal finance intelligence
+            Private, precision personal finance ledger
           </p>
         </div>
 
@@ -155,7 +155,7 @@ export default function SignupPage() {
                 <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
                   We&apos;ve sent a verification link to{' '}
                   <span className="font-semibold text-slate-800">{email}</span>. Click the link in
-                  the email to activate your Monzi 2.0 account.
+                  the email to activate your Monetra account.
                 </p>
               </div>
 

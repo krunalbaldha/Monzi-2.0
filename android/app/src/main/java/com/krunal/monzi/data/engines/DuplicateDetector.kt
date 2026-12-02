@@ -41,11 +41,15 @@ object DuplicateDetector {
             }
         }
 
-        // 2. Exact duplicate by reference_id + amount + direction
+        // 2. Exact duplicate by reference_id + amount + direction + bank scope
         val ref = candidate.referenceId?.trim()?.lowercase(Locale.US).orEmpty()
         if (ref.length >= 6) {
             val refMatch = activeExisting.firstOrNull {
-                it.referenceId?.trim()?.lowercase(Locale.US) == ref &&
+                val sameBank = candidate.bankName.equals("Bank", ignoreCase = true) ||
+                    it.bankName.equals("Bank", ignoreCase = true) ||
+                    it.bankName.equals(candidate.bankName, ignoreCase = true)
+                sameBank &&
+                    it.referenceId?.trim()?.lowercase(Locale.US) == ref &&
                     it.direction.equals(candidate.direction, ignoreCase = true) &&
                     MoneyMath.absDiff(it.amount, candidate.amount) <= 0.01
             }
@@ -59,8 +63,13 @@ object DuplicateDetector {
         }
 
         // 3. Possible duplicate: same account + amount + direction within 10 mins + merchant similarity
+        //    Never flag POSSIBLE_DUPLICATE if both have distinct non-empty reference IDs (Audit #57)
         val candMerchant = normalizeMerchant(candidate.merchant)
         val possibleMatch = activeExisting.firstOrNull { existing ->
+            val existingRef = existing.referenceId?.trim()?.lowercase(Locale.US).orEmpty()
+            if (ref.length >= 6 && existingRef.length >= 6 && ref != existingRef) {
+                return@firstOrNull false
+            }
             val sameAccount = if (!candidate.accountId.isNullOrBlank() && !existing.accountId.isNullOrBlank()) {
                 candidate.accountId == existing.accountId
             } else {
@@ -94,7 +103,8 @@ object DuplicateDetector {
 
     internal fun merchantSimilarity(a: String, b: String): Double {
         if (a.isEmpty() || b.isEmpty()) return 0.0
-        if (a == b || a.contains(b) || b.contains(a)) return 1.0
+        if (a == b) return 1.0
+        if ((a.length >= 4 && b.contains(a)) || (b.length >= 4 && a.contains(b))) return 0.85
         val maxLen = maxOf(a.length, b.length)
         val prefixLen = a.zip(b).takeWhile { it.first == it.second }.count()
         return prefixLen.toDouble() / maxLen.toDouble()

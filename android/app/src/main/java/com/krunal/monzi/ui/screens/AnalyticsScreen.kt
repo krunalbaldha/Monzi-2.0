@@ -60,6 +60,7 @@ import com.krunal.monzi.ui.theme.MonziColors
 import com.krunal.monzi.ui.theme.MonziDimens
 import com.krunal.monzi.ui.theme.formatCompactInr
 import com.krunal.monzi.ui.theme.formatInr
+import com.krunal.monzi.util.IstTime
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -524,10 +525,11 @@ fun AnalyticsScreen(
             onDismissRequest = { showDatePicker = false },
             confirmButton = {
                 TextButton(onClick = {
-                    val start = pickerState.selectedStartDateMillis
-                    val end = pickerState.selectedEndDateMillis?.let { it + 86_399_999L }
-                    if (start != null && end != null) {
-                        onSelectPeriod(AnalyticsPeriod.CUSTOM, start, end)
+                    val rawStart = pickerState.selectedStartDateMillis
+                    val rawEnd = pickerState.selectedEndDateMillis
+                    if (rawStart != null && rawEnd != null) {
+                        val (istStart, istEnd) = IstTime.utcPickerRangeToIstMillis(rawStart, rawEnd)
+                        onSelectPeriod(AnalyticsPeriod.CUSTOM, istStart, istEnd)
                     }
                     showDatePicker = false
                 }) {

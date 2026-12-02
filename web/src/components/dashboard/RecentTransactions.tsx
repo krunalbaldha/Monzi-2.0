@@ -18,19 +18,21 @@ interface RecentTransactionsProps {
   onRefresh?: () => void;
 }
 
+import { shiftIstDateKey, toIstDateKey } from '@/lib/financeEngine';
+
 function getDateGroupLabel(dateStr: string): string {
   const d = new Date(dateStr);
   const now = new Date();
+  const txKey = toIstDateKey(d);
+  const todayKey = toIstDateKey(now);
+  const yesterdayKey = shiftIstDateKey(todayKey, -1);
 
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const startOfYesterday = startOfToday - 86400000;
-  const txDayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  if (txKey === todayKey) return 'Today';
+  if (txKey === yesterdayKey) return 'Yesterday';
 
-  if (txDayStart === startOfToday) return 'Today';
-  if (txDayStart === startOfYesterday) return 'Yesterday';
-
-  const sameYear = d.getFullYear() === now.getFullYear();
+  const sameYear = txKey.slice(0, 4) === todayKey.slice(0, 4);
   return new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
     day: 'numeric',
     month: 'short',
     ...(sameYear ? {} : { year: 'numeric' }),
@@ -40,6 +42,7 @@ function getDateGroupLabel(dateStr: string): string {
 function formatTime(dateStr: string): string {
   const d = new Date(dateStr);
   return new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
     hour: '2-digit',
     minute: '2-digit',
   }).format(d);
@@ -53,7 +56,7 @@ function formatInr(val: number): string {
   }).format(val);
 }
 
-export function RecentTransactions({
+export const RecentTransactions = React.memo(function RecentTransactions({
   transactions,
   loading = false,
   onRefresh,
@@ -83,19 +86,19 @@ export function RecentTransactions({
       <GlassCard className="p-4 sm:p-6 h-full flex flex-col">
         <div className="flex items-center justify-between mb-4">
           <div>
-            <h3 className="text-sm sm:text-base font-bold text-slate-900 tracking-tight">
-              Recent Transactions
+            <h3 className="text-sm sm:text-base font-bold text-[#0B1220] tracking-tight">
+              Recent Ledger Activity
             </h3>
             <p className="text-[11px] sm:text-xs text-slate-500 font-medium mt-0.5">
-              Synced from bank SMS & manual entries
+              Real-time synced SMS &amp; manual entries
             </p>
           </div>
           {transactions && transactions.length > 0 && !loading && (
             <Link
               href="/transactions"
-              className="inline-flex items-center gap-1 min-h-[44px] px-2 text-xs font-semibold text-blue-600 hover:text-blue-700 transition-colors"
+              className="inline-flex items-center gap-1 min-h-[36px] px-2.5 rounded-lg text-xs font-semibold text-slate-700 hover:text-[#0B1220] hover:bg-slate-100 transition-colors"
             >
-              <span>View All</span>
+              <span>Full Ledger</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </Link>
           )}
@@ -106,33 +109,34 @@ export function RecentTransactions({
         ) : !transactions || transactions.length === 0 ? (
           <EmptyState
             icon={ArrowLeftRight}
-            title="No Transactions Found"
-            description="Your database currently has no transaction records. Add your first transaction or sync incoming bank SMS."
-            actionLabel="Add Transaction"
+            title="No Ledger Entries Yet"
+            description="Record an expense, income, transfer, or sync bank SMS to get started."
+            actionLabel="Record Entry"
             onAction={() => setIsAddOpen(true)}
-            className="flex-1 !py-10 !shadow-none border border-dashed border-slate-200/80 bg-slate-50/40"
+            className="flex-1 !py-10 !shadow-none border border-dashed border-slate-200 bg-slate-50/50"
           />
         ) : (
           <div className="space-y-4">
             {grouped.map((group) => (
               <div key={group.label}>
                 <div className="px-2 pb-1.5 flex items-center justify-between">
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
                     {group.label}
                   </span>
                   <span className="text-[10px] font-medium text-slate-400">
-                    {group.items.length} {group.items.length === 1 ? 'txn' : 'txns'}
+                    {group.items.length} {group.items.length === 1 ? 'entry' : 'entries'}
                   </span>
                 </div>
-                <div className="divide-y divide-slate-100/80">
+                <div className="divide-y divide-slate-100">
                   {group.items.map((tx) => {
                     const isCredit = tx.direction === 'CREDIT';
-                    const isTransfer = tx.transaction_type === 'TRANSFER' || tx.transaction_type === 'CC_BILL_PAYMENT';
+                    const isTransfer = tx.transaction_type === 'TRANSFER';
+                    const isCcPay = tx.transaction_type === 'CC_BILL_PAYMENT';
                     const visual = getCategoryVisual(
                       tx.categories?.name,
                       tx.transaction_type,
                       tx.direction,
-                      tx.merchant
+                      tx.merchant || undefined
                     );
                     const CatIcon = visual.icon;
                     const accentColor = tx.categories?.color || visual.defaultColor;
@@ -142,26 +146,33 @@ export function RecentTransactions({
                         type="button"
                         key={tx.id}
                         onClick={() => setSelectedTx(tx)}
-                        className="w-full min-h-[72px] py-3 px-2.5 flex items-center justify-between gap-3 rounded-xl hover:bg-slate-50/80 active:bg-slate-100/80 transition-all text-left cursor-pointer"
+                        className="w-full py-3 px-2.5 flex items-center justify-between gap-3 rounded-xl hover:bg-slate-50 active:bg-slate-100 transition-colors text-left cursor-pointer"
                       >
                         <div className="flex items-center gap-3 min-w-0">
                           <div className="relative shrink-0">
                             <div
                               style={{
-                                backgroundColor: `${accentColor}16`,
+                                backgroundColor: `${accentColor}15`,
                                 color: accentColor,
-                                borderColor: `${accentColor}30`,
                               }}
-                              className="w-10 h-10 rounded-xl border flex items-center justify-center"
+                              className="w-9 h-9 rounded-xl flex items-center justify-center"
                             >
                               <CatIcon className="w-4 h-4" />
                             </div>
                             <span
                               className={`absolute -bottom-1 -right-1 w-4 h-4 rounded-full border-2 border-white flex items-center justify-center ${
-                                isTransfer ? 'bg-violet-600' : isCredit ? 'bg-emerald-500' : 'bg-rose-500'
+                                isTransfer
+                                  ? 'bg-indigo-600'
+                                  : isCcPay
+                                  ? 'bg-amber-500'
+                                  : isCredit
+                                  ? 'bg-emerald-600'
+                                  : 'bg-rose-600'
                               } text-white`}
                             >
-                              {isCredit ? (
+                              {isTransfer ? (
+                                <ArrowLeftRight className="w-2.5 h-2.5" />
+                              ) : isCredit ? (
                                 <ArrowDownLeft className="w-2.5 h-2.5" />
                               ) : (
                                 <ArrowUpRight className="w-2.5 h-2.5" />
@@ -171,37 +182,38 @@ export function RecentTransactions({
 
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5 flex-wrap">
-                              <p className="text-sm font-bold text-slate-900 tracking-tight truncate max-w-[155px] sm:max-w-[240px]">
+                              <p className="text-sm font-semibold text-[#0B1220] tracking-tight truncate max-w-[160px] sm:max-w-[230px]">
                                 {tx.merchant || 'Unknown Merchant'}
                               </p>
-                              <Badge
-                                type={tx.transaction_type}
-                                className="text-[10px] py-0 px-2"
-                              />
+                              <Badge type={tx.transaction_type} size="sm" />
                             </div>
-                            <p className="text-xs text-slate-500 font-medium mt-0.5 truncate">
+                            <p className="text-[11px] text-slate-500 font-medium mt-0.5 truncate">
                               {formatTime(tx.transaction_date)}
                               {tx.payment_mode ? ` • ${tx.payment_mode}` : ''}
                               {tx.categories?.name ? ` • ${tx.categories.name}` : ''}
-                              {tx.accounts?.bank_name
-                                ? ` • ${tx.accounts.bank_name}`
-                                : ''}
+                              {tx.accounts?.bank_name ? ` • ${tx.accounts.bank_name}` : ''}
                             </p>
                           </div>
                         </div>
 
                         <div className="text-right shrink-0">
                           <p
-                            className={`text-sm font-bold font-mono tracking-tight ${
-                              isCredit ? 'text-emerald-600' : 'text-rose-600'
+                            className={`text-sm font-bold font-mono tabular-nums tracking-tight ${
+                              isTransfer
+                                ? 'text-indigo-700'
+                                : isCcPay
+                                ? 'text-amber-700'
+                                : isCredit
+                                ? 'text-emerald-700'
+                                : 'text-[#0B1220]'
                             }`}
                           >
-                            {isCredit ? '+' : '-'}
+                            {isTransfer ? '' : isCredit ? '+' : '-'}
                             {formatInr(Number(tx.amount))}
                           </p>
                           {tx.parsed_available_balance !== undefined &&
                             tx.parsed_available_balance !== null && (
-                              <p className="text-[10px] text-slate-400 font-mono mt-0.5 hidden sm:block">
+                              <p className="text-[10px] text-slate-400 font-mono tabular-nums mt-0.5 hidden sm:block">
                                 Bal: {formatInr(Number(tx.parsed_available_balance))}
                               </p>
                             )}
@@ -229,4 +241,4 @@ export function RecentTransactions({
       />
     </>
   );
-}
+});

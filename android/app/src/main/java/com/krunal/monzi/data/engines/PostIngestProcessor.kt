@@ -72,9 +72,9 @@ object PostIngestProcessor {
             }
         }
 
-        // 4. Refund / reversal detection & linking
+        // 4. Refund / reversal detection & linking (passes existing refunds to enforce cumulative cap)
         if (txn.direction == "CREDIT" && (txn.isRefund || txn.transactionType == "REFUND" || txn.transactionType == "REVERSAL")) {
-            val refundOutcome = RefundDetector.detectRefund(txn, allTxns, userId)
+            val refundOutcome = RefundDetector.detectRefund(txn, allTxns, userId, db.getAllRefunds())
             if (refundOutcome != null) {
                 db.upsertRefund(refundOutcome.refundRecord)
                 val matchedOrig = refundOutcome.matchedOriginalTransaction
@@ -96,6 +96,46 @@ object PostIngestProcessor {
                 }
             }
         }
+
+        // 4b. Recalculate affected account balances & reconcile credit card statement payments on late SMS / CC pay
+        if (txn.transactionType == "CC_BILL_PAYMENT") {
+            val ccTargetId = transferOutcome?.creditTransactionId?.let { cId ->
+                allTxns.firstOrNull { it.localId == cId }?.accountId
+            } ?: txn.targetCardMask?.let { mask ->
+                accounts.firstOrNull { it.accountType == "CREDIT_CARD" && it.accountNumberMask.endsWith(mask.takeLast(4), ignoreCase = true) }?.id
+            } ?: accounts.singleOrNull { it.accountType == "CREDIT_CARD" }?.id
+
+            if (ccTargetId != null) {
+                val targetStmt = db.getAllStatements()
+                    .filter { it.accountId == ccTargetId && it.statementDateMs <= txn.transactionDateMs }
+                    .maxByOrNull { it.statementDateMs }
+                if (targetStmt != null) {
+                    val existingPayments = db.getAllCcPayments().filter { it.cardAccountId == ccTargetId }
+                    if (existingPayments.none { it.transactionId == txn.localId }) {
+                        db.insertCcPayment(
+                            com.krunal.monzi.data.CreditCardPaymentEntity(
+                                id = UUID.randomUUID().toString(),
+                                userId = userId,
+                                cardAccountId = ccTargetId,
+                                sourceAccountId = if (txn.direction == "DEBIT") txn.accountId else null,
+                                statementId = targetStmt.id,
+                                transactionId = txn.localId,
+                                amount = MoneyMath.round2(txn.amount),
+                                paymentDateMs = txn.transactionDateMs
+                            )
+                        )
+                        val updatedPaid = MoneyMath.add(targetStmt.paidAmount, txn.amount)
+                        val updatedStmt = targetStmt.copy(
+                            paidAmount = updatedPaid,
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                        val newStatus = BudgetAndCardEngine.computeStatementStatus(updatedStmt)
+                        db.upsertStatement(updatedStmt.copy(paymentStatus = newStatus))
+                    }
+                }
+            }
+        }
+        ReconciliationEngine.recalculateAllAccountBalances(db)
 
         // 5. Budget threshold evaluation (trigger once per crossing)
         val alertsEnabled = context?.let { com.krunal.monzi.data.AuthSessionManager(it).isBudgetAlertsEnabled() } ?: true

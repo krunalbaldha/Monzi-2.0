@@ -32,6 +32,8 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { Account, Category, Transaction } from '@/lib/types';
+import { useFinanceStore } from '@/components/finance/FinanceStoreProvider';
+import { clearOfflineSnapshots } from '@/lib/offlineStore';
 import { useToast } from '@/components/ui/Toast';
 import { usePwa } from '@/components/pwa/PwaProvider';
 import { useSms } from '@/components/sms/SmsProvider';
@@ -117,6 +119,7 @@ export default function SettingsPage() {
 
   const toast = useToast();
   const { isInstallable, isInstalled, isIos, triggerInstall } = usePwa();
+  const { report, refreshAll } = useFinanceStore();
 
   // Bind directly to useAuth().profile
   useEffect(() => {
@@ -432,8 +435,10 @@ export default function SettingsPage() {
       toast.success(data.message || 'Your transactions and accounts have been cleared');
       setIsResetModalOpen(false);
       setResetConfirmInput('');
+      await clearOfflineSnapshots();
       fetchAll();
       checkHealth();
+      await refreshAll(true);
       window.dispatchEvent(new CustomEvent('monzi:refresh'));
     } catch (err: unknown) {
       toast.error(err instanceof Error ? err.message : 'Reset failed');
@@ -453,10 +458,7 @@ export default function SettingsPage() {
       .join('') ||
     'U';
 
-  const totalAccountBalance = accounts.reduce(
-    (sum, a) => sum + Number(a.current_balance),
-    0
-  );
+  const totalAccountBalance = report.summary.net_worth;
 
   const permissionPill = (() => {
     if (sms.permissionState === 'granted') {

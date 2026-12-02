@@ -1,13 +1,13 @@
 {
-  "name": "Monzi 2.0 – Personal Finance Intelligence",
-  "short_name": "Monzi",
-  "description": "Zero manual entry. Track accounts, transactions and cash flow in real-time.",
+  "name": "Monetra – Intelligent Personal Finance",
+  "short_name": "Monetra",
+  "description": "Precision personal finance ledger, real-time bank sync, cash flow, and net worth intelligence.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#F8FAFC",
-  "theme_color": "#2563EB",
+  "background_color": "#F6F7F9",
+  "theme_color": "#0F172A",
   "categories": ["finance", "productivity", "utilities"],
   "icons": [
     {
@@ -43,24 +43,24 @@
   ],
   "shortcuts": [
     {
-      "name": "Home",
+      "name": "Overview",
       "url": "/",
-      "description": "Financial dashboard & live overview"
+      "description": "Net worth, cash flow, and live financial overview"
     },
     {
-      "name": "Transactions",
+      "name": "Ledger",
       "url": "/transactions",
-      "description": "View all synced transactions"
+      "description": "Search and manage all transactions and transfers"
     },
     {
       "name": "Analytics",
       "url": "/analytics",
-      "description": "View financial insights & cash flow"
+      "description": "Category breakdown and cash flow insights"
     },
     {
       "name": "Accounts",
       "url": "/accounts",
-      "description": "View bank accounts and cards"
+      "description": "View accounts, credit cards, and balance sheet"
     }
   ]
 }

@@ -10,6 +10,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 sealed class ApiResult<out T> {
@@ -668,7 +669,7 @@ class SupabaseApiClient(
             put("p_transaction_type", toSupabaseTransactionType(record.transactionType))
             put("p_bank_name", record.bankName)
             put("p_account_mask", record.accountMask)
-            put("p_account_type", inferAccountType(record.bankName, record.merchant))
+            put("p_account_type", inferAccountType(record.bankName, record.merchant, record.transactionType))
             put("p_merchant", record.merchant ?: "Bank Transaction")
             put("p_payment_mode", record.paymentMode)
             put("p_reference_id", record.referenceId ?: JSONObject.NULL)
@@ -1295,10 +1296,13 @@ class SupabaseApiClient(
         }
     }
 
-    private fun inferAccountType(bankName: String, merchant: String?): String {
-        val text = "$bankName ${merchant ?: ""}".lowercase()
-        if (Regex("credit card|cc bill|cc payment").containsMatchIn(text)) return "CREDIT_CARD"
-        if (Regex("phonepe|google pay|paytm|amazon pay").containsMatchIn(text)) return "WALLET"
+    private fun inferAccountType(bankName: String, merchant: String?, transactionType: String? = null): String {
+        val bankLower = bankName.lowercase(Locale.US)
+        if (Regex("phonepe|google pay|paytm|amazon pay").containsMatchIn(bankLower)) return "WALLET"
+        if (transactionType.equals("CC_PURCHASE", ignoreCase = true)) return "CREDIT_CARD"
+        if (transactionType.equals("CC_BILL_PAYMENT", ignoreCase = true)) return "SAVINGS"
+        val text = "$bankName ${merchant ?: ""}".lowercase(Locale.US)
+        if (Regex("credit card|cc txn|card ending").containsMatchIn(text)) return "CREDIT_CARD"
         return "SAVINGS"
     }
 
@@ -1308,12 +1312,12 @@ class SupabaseApiClient(
     }
 
     private fun toSupabaseTransactionType(type: String): String {
-        return when (type.uppercase()) {
-            "EXPENSE", "INCOME", "TRANSFER", "REFUND", "INVESTMENT", "CC_BILL_PAYMENT", "CASH_WITHDRAWAL", "UNCLASSIFIED" -> type.uppercase()
-            "REVERSAL" -> "REFUND"
-            "CC_PURCHASE", "BANK_CHARGES" -> "EXPENSE"
-            "ATM_WITHDRAWAL" -> "CASH_WITHDRAWAL"
-            "INTEREST", "CASH_DEPOSIT" -> "INCOME"
+        return when (type.uppercase(Locale.US)) {
+            "EXPENSE", "INCOME", "TRANSFER", "REFUND", "REVERSAL",
+            "INVESTMENT", "CC_BILL_PAYMENT", "CC_PURCHASE",
+            "CASHBACK", "LOAN_DISBURSAL", "LOAN_REPAYMENT",
+            "INTEREST", "BANK_CHARGES", "ATM_WITHDRAWAL",
+            "CASH_DEPOSIT", "CASH_WITHDRAWAL", "UNCLASSIFIED", "OTHER" -> type.uppercase(Locale.US)
             else -> "UNCLASSIFIED"
         }
     }

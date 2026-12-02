@@ -8,10 +8,20 @@ export type TransactionType =
   | 'REVERSAL'
   | 'INVESTMENT'
   | 'CC_BILL_PAYMENT'
+  | 'CC_PURCHASE'
+  | 'INTEREST'
+  | 'CASHBACK'
+  | 'LOAN_DISBURSAL'
+  | 'LOAN_REPAYMENT'
+  | 'BANK_CHARGES'
+  | 'ATM_WITHDRAWAL'
+  | 'CASH_DEPOSIT'
   | 'CASH_WITHDRAWAL'
+  | 'UNMATCHED_REFUND'
+  | 'OTHER'
   | 'UNCLASSIFIED';
 
-export type AccountType = 'SAVINGS' | 'CURRENT' | 'CREDIT_CARD' | 'WALLET';
+export type AccountType = 'SAVINGS' | 'CURRENT' | 'CREDIT_CARD' | 'WALLET' | 'LOAN' | 'INVESTMENT' | 'CASH';
 
 export type SmsProcessingStatus =
   | 'PROCESSED'
@@ -35,12 +45,19 @@ export interface Account {
   id: string;
   user_id?: string;
   bank_name: string;
+  account_name?: string | null;
   account_number_mask: string;
   account_type: AccountType;
   initial_balance: number;
   opening_balance?: number;
+  opening_balance_date?: string | null;
   current_balance: number;
+  available_balance?: number | null;
+  credit_limit?: number | null;
   balance_source?: BalanceSource;
+  reconciliation_status?: string;
+  ledger_completeness?: string | null;
+  mapping_status?: string | null;
   account_status?: string;
   last_synced_at?: string;
   created_at: string;
@@ -59,22 +76,28 @@ export interface Category {
 export interface Transaction {
   id: string;
   user_id?: string;
-  account_id?: string;
-  category_id?: string;
+  account_id?: string | null;
+  category_id?: string | null;
   amount: number;
   direction: TransactionDirection;
   transaction_type: TransactionType;
-  merchant?: string;
-  payment_mode?: string;
-  reference_id?: string;
+  merchant?: string | null;
+  payment_mode?: string | null;
+  reference_id?: string | null;
   sms_fingerprint: string;
-  parsed_available_balance?: number;
+  idempotency_key?: string | null;
+  parsed_available_balance?: number | null;
   is_self_transfer?: boolean;
   is_refund?: boolean;
   is_excluded_from_totals: boolean;
-  duplicate_status?: string;
-  linked_transaction_id?: string;
-  notes?: string;
+  duplicate_status?: string | null;
+  transfer_status?: string | null;
+  refund_status?: string | null;
+  linked_transaction_id?: string | null;
+  transfer_group_id?: string | null;
+  target_card_mask?: string | null;
+  settlement_target?: string | null;
+  notes?: string | null;
   currency?: string;
   transaction_source?: TransactionSource;
   transaction_status?: TransactionStatus;
@@ -87,12 +110,32 @@ export interface Transaction {
     bank_name: string;
     account_number_mask: string;
     account_type: AccountType;
-  };
+  } | null;
   categories?: {
+    id?: string;
     name: string;
     icon?: string;
     color: string;
-  };
+  } | null;
+}
+
+export interface AccountBalanceSnapshot {
+  id: string;
+  account_id: string;
+  reported_balance: number;
+  calculated_balance_at_snapshot?: number | null;
+  discrepancy_amount?: number;
+  source_transaction_id?: string | null;
+  snapshot_at: string;
+}
+
+export interface AccountBalanceAdjustment {
+  id: string;
+  account_id: string;
+  adjustment_amount: number;
+  reason: string;
+  approved: boolean;
+  created_at: string;
 }
 
 export interface ParsedTransaction {
@@ -104,21 +147,19 @@ export interface ParsedTransaction {
   reference_id?: string;
   payment_mode?: string;
   parsed_available_balance?: number;
+  parsed_credit_limit?: number;
+  target_card_mask?: string;
   transaction_date?: string;
-  transaction_type:
-    | 'EXPENSE'
-    | 'INCOME'
-    | 'TRANSFER'
-    | 'REFUND'
-    | 'CC_BILL_PAYMENT'
-    | 'UNCLASSIFIED';
-  // Extended fields
+  transaction_type: TransactionType;
   transaction_category?: string;
   is_duplicate?: boolean;
   is_failed?: boolean;
   is_self_transfer?: boolean;
   is_cashback?: boolean;
   is_refund?: boolean;
+  is_card_transaction?: boolean;
+  is_investment?: boolean;
+  is_loan?: boolean;
 }
 
 export interface SmsProcessingLog {
@@ -137,29 +178,121 @@ export interface SmsProcessingLog {
   created_at: string;
 }
 
+export type StatsPeriodKey =
+  | 'TODAY'
+  | 'YESTERDAY'
+  | 'THIS_WEEK'
+  | 'THIS_MONTH'
+  | 'PREVIOUS_MONTH'
+  | 'FINANCIAL_YEAR'
+  | 'ALL_TIME'
+  | 'CUSTOM';
+
+export interface AccountLedgerSummary {
+  account_id: string;
+  bank_name: string;
+  account_name?: string | null;
+  account_number_mask: string;
+  account_type: AccountType;
+  opening_balance: number;
+  total_inflows: number;
+  total_outflows: number;
+  internal_transfers_in: number;
+  internal_transfers_out: number;
+  closing_balance: number;
+  calculated_balance: number;
+  discrepancy_amount: number;
+  balance_source: BalanceSource;
+  reconciliation_status: string;
+  tx_count: number;
+  credit_limit?: number | null;
+  available_credit?: number | null;
+  utilization_pct?: number;
+  opening_debt_remaining?: number;
+  current_spend_outstanding?: number;
+  ledger_completeness?: 'COMPLETE' | 'INCOMPLETE_HISTORY' | 'UNMAPPED';
+  missing_history_detected?: boolean;
+  needs_account_mapping?: boolean;
+}
+
+export type ComparisonStatus = 'PERCENT' | 'NO_BASELINE' | 'NEW';
+
 export interface FinancialSummary {
   total_balance: number;
-  total_income?: number;
-  total_expenses?: number;
+  total_assets: number;
+  total_liabilities: number;
+  credit_outstanding: number;
+  net_worth: number;
+  total_income: number;
+  total_expenses: number;
+  net_cash_flow: number;
+  savings: number;
   monthly_income: number;
   monthly_expense: number;
   net_savings: number;
   savings_rate: number;
-  income_change_pct: number;
-  expense_change_pct: number;
-  refunds_total?: number;
-  cashback_total?: number;
+  internal_transfers: number;
+  cc_bill_payments: number;
+  cc_bill_payments_covered: number;
+  cc_bill_payments_uncovered: number;
+  unmatched_cc_payments_total: number;
+  opening_debt_settled_total: number;
+  investments_total: number;
+  loan_credits_total: number;
+  loan_repayments_total: number;
+  cash_withdrawals_total: number;
+  cash_deposits_total: number;
+  unmatched_refunds_total: number;
+  all_time_income: number;
+  all_time_expenses: number;
+  all_time_net_cash_flow: number;
+  all_time_internal_transfers: number;
+  income_change_pct: number | null;
+  expense_change_pct: number | null;
+  income_change_status: ComparisonStatus;
+  expense_change_status: ComparisonStatus;
+  refunds_total: number;
+  cashback_total: number;
+  valid_tx_count: number;
   total_tx_count?: number;
 }
 
-export interface DailyFinancialSummary {
-  date: string;
-  total_income: number;
-  total_expenses: number;
-  net_savings: number;
+export interface TodaySummary {
+  income: number;
+  expenses: number;
+  net: number;
+  internal_transfers: number;
   transaction_count: number;
-  top_category: string;
-  top_merchant: string;
+  top_category: string | null;
+  yesterday_expenses: number;
+  expense_delta_pct: number;
+}
+
+export interface BankSummaryItem {
+  bank_name: string;
+  account_count: number;
+  balance: number;
+  total_credit: number;
+  total_debit: number;
+  internal_transfer_volume: number;
+  tx_count: number;
+}
+
+export interface FinancialReport {
+  period: StatsPeriodKey;
+  period_label: string;
+  prev_label: string;
+  summary: FinancialSummary;
+  today: TodaySummary;
+  accountLedgers: AccountLedgerSummary[];
+  bankSummary: BankSummaryItem[];
+  dailyTrend: Array<{ date: string; label: string; income: number; expense: number }>;
+  periodTrend: Array<{ label: string; income: number; expense: number }>;
+  cashFlow: Array<{ month: string; monthKey?: string; income: number; expense: number }>;
+  categoryBreakdown: Array<{ name: string; value: number; color: string; count?: number; pct?: number }>;
+  topMerchants: Array<{ merchant: string; total: number; count: number }>;
+  insights: string[];
+  source?: string;
 }
 
 export interface IncomingSmsPayload {

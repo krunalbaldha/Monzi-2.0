@@ -10,17 +10,22 @@ export interface OfflineSnapshotRecord<T = unknown> {
 
 export interface BrowserSyncQueueItem {
   id: string;
+  endpoint?: string;
+  method?: 'POST' | 'PATCH' | 'DELETE';
   payload: Record<string, unknown>;
   sync_status: OfflineSyncStatus;
   retry_count: number;
   last_attempt_at: string | null;
+  next_retry_at?: string | null;
+  last_error?: string | null;
   created_at: string;
 }
 
 const DB_NAME = 'monzi_offline_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_SNAPSHOTS = 'snapshots';
 const STORE_SYNC_QUEUE = 'sync_queue';
+const BROADCAST_CHANNEL_NAME = 'monetra_sync_bus';
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 let activeFlushPromise: Promise<{ synced: number; failed: number }> | null = null;
@@ -80,6 +85,42 @@ function generateLocalId(): string {
   return `sync_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export function broadcastSyncMessage(type: string, detail?: Record<string, unknown>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if ('BroadcastChannel' in window) {
+      const ch = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+      ch.postMessage({ type, detail, ts: Date.now() });
+      ch.close();
+    }
+  } catch {
+    // Ignore BroadcastChannel unavailability
+  }
+}
+
+export function subscribeSyncBroadcast(
+  onMessage: (msg: { type: string; detail?: Record<string, unknown>; ts: number }) => void
+): () => void {
+  if (typeof window === 'undefined' || !('BroadcastChannel' in window)) {
+    return () => {};
+  }
+  try {
+    const ch = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+    const handler = (ev: MessageEvent) => {
+      if (ev.data && typeof ev.data.type === 'string') {
+        onMessage(ev.data);
+      }
+    };
+    ch.addEventListener('message', handler);
+    return () => {
+      ch.removeEventListener('message', handler);
+      ch.close();
+    };
+  } catch {
+    return () => {};
+  }
+}
+
 export async function saveOfflineSnapshot<T>(key: string, data: T): Promise<void> {
   if (!isIndexedDbAvailable() || !key) return;
   try {
@@ -127,7 +168,25 @@ export async function loadOfflineSnapshot<T>(
   }
 }
 
-export async function enqueueBrowserSync(payload: Record<string, unknown>): Promise<string> {
+export async function clearOfflineSnapshots(): Promise<void> {
+  if (!isIndexedDbAvailable()) return;
+  try {
+    const db = await openOfflineDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_SNAPSHOTS, 'readwrite');
+      tx.objectStore(STORE_SNAPSHOTS).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export async function enqueueBrowserSync(
+  payload: Record<string, unknown>,
+  opts?: { endpoint?: string; method?: 'POST' | 'PATCH' | 'DELETE' }
+): Promise<string> {
   const id = generateLocalId();
   if (!isIndexedDbAvailable()) return id;
 
@@ -138,10 +197,14 @@ export async function enqueueBrowserSync(payload: Record<string, unknown>): Prom
       const store = tx.objectStore(STORE_SYNC_QUEUE);
       const item: BrowserSyncQueueItem = {
         id,
+        endpoint: opts?.endpoint || '/api/sync',
+        method: opts?.method || 'POST',
         payload,
         sync_status: 'PENDING',
         retry_count: 0,
         last_attempt_at: null,
+        next_retry_at: null,
+        last_error: null,
         created_at: new Date().toISOString(),
       };
       store.put(item);
@@ -207,7 +270,7 @@ async function deleteQueueItem(id: string): Promise<void> {
   });
 }
 
-export async function flushBrowserSyncQueue(): Promise<{ synced: number; failed: number }> {
+export async function flushBrowserSyncQueue(force = false): Promise<{ synced: number; failed: number }> {
   if (!isIndexedDbAvailable() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
     return { synced: 0, failed: 0 };
   }
@@ -222,16 +285,26 @@ export async function flushBrowserSyncQueue(): Promise<{ synced: number; failed:
 
     try {
       const queue = await getBrowserSyncQueue();
-      const pendingItems = queue.filter((item) => isPendingStatus(item.sync_status));
+      const nowMs = Date.now();
+      const pendingItems = queue.filter((item) => {
+        if (!isPendingStatus(item.sync_status)) return false;
+        if (!force && item.next_retry_at) {
+          const retryMs = new Date(item.next_retry_at).getTime();
+          if (!Number.isNaN(retryMs) && retryMs > nowMs) return false;
+        }
+        return true;
+      });
 
       for (const item of pendingItems) {
         const nowIso = new Date().toISOString();
+        const endpoint = item.endpoint || '/api/sync';
+        const method = item.method || 'POST';
         try {
-          const res = await fetch('/api/sync', {
-            method: 'POST',
+          const res = await fetch(endpoint, {
+            method,
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(item.payload),
+            body: method === 'DELETE' ? undefined : JSON.stringify(item.payload),
           });
 
           if (res.ok) {
@@ -240,26 +313,43 @@ export async function flushBrowserSyncQueue(): Promise<{ synced: number; failed:
             continue;
           }
 
-          const isClientPayloadError = res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 408 && res.status !== 429;
+          const isClientPayloadError =
+            res.status >= 400 &&
+            res.status < 500 &&
+            res.status !== 401 &&
+            res.status !== 408 &&
+            res.status !== 429;
+          const nextRetries = item.retry_count + 1;
+          const backoffMs = Math.min(300_000, 5_000 * Math.pow(2, Math.min(nextRetries, 6)));
           await putQueueItem({
             ...item,
             sync_status: isClientPayloadError ? 'FAILED' : 'RETRY_SCHEDULED',
-            retry_count: item.retry_count + 1,
+            retry_count: nextRetries,
             last_attempt_at: nowIso,
+            next_retry_at: isClientPayloadError ? null : new Date(Date.now() + backoffMs).toISOString(),
+            last_error: `HTTP ${res.status}`,
           });
           failed += 1;
-        } catch {
+        } catch (err) {
+          const nextRetries = item.retry_count + 1;
+          const backoffMs = Math.min(300_000, 5_000 * Math.pow(2, Math.min(nextRetries, 6)));
           await putQueueItem({
             ...item,
             sync_status: 'RETRY_SCHEDULED',
-            retry_count: item.retry_count + 1,
+            retry_count: nextRetries,
             last_attempt_at: nowIso,
+            next_retry_at: new Date(Date.now() + backoffMs).toISOString(),
+            last_error: err instanceof Error ? err.message : 'Network error',
           });
           failed += 1;
         }
       }
     } finally {
       activeFlushPromise = null;
+    }
+
+    if (synced > 0) {
+      broadcastSyncMessage('QUEUE_FLUSHED', { synced });
     }
 
     return { synced, failed };

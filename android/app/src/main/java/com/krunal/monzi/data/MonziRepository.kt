@@ -1165,13 +1165,28 @@ class MonziRepository(
         reason: String
     ): ApiResult<Unit> = withContext(Dispatchers.IO) {
         val userId = sessionMgr.getUserId()
+        val roundedAmt = MoneyMath.round2(adjustmentAmount)
+        val cleanReason = reason.trim().ifBlank { "Manual balance reconciliation adjustment" }
+        val nowMs = System.currentTimeMillis()
+        // Idempotency guard against rapid duplicate adjustment submissions (Audit #34)
+        val existingRecent = db.getAllAdjustments().firstOrNull {
+            it.accountId == account.id &&
+                MoneyMath.absDiff(it.adjustmentAmount, roundedAmt) <= 0.01 &&
+                it.reason.equals(cleanReason, ignoreCase = true) &&
+                (nowMs - it.createdAtMs) <= 60_000L
+        }
+        if (existingRecent != null) {
+            return@withContext ApiResult.Success(Unit)
+        }
+
         val adj = AccountBalanceAdjustmentEntity(
             id = UUID.randomUUID().toString(),
             userId = userId,
             accountId = account.id,
-            adjustmentAmount = MoneyMath.round2(adjustmentAmount),
-            reason = reason.trim().ifBlank { "Manual balance reconciliation adjustment" },
-            approved = true
+            adjustmentAmount = roundedAmt,
+            reason = cleanReason,
+            approved = true,
+            createdAtMs = nowMs
         )
         db.insertAdjustment(adj)
 
@@ -1182,8 +1197,9 @@ class MonziRepository(
             snapshots = db.getSnapshotsForAccount(account.id)
         )
         val updatedAcc = account.copy(
-            currentBalance = summary.calculatedBalance,
+            currentBalance = summary.closingBalance,
             reconciliationStatus = summary.reconciliationStatus,
+            ledgerCompleteness = summary.ledgerCompleteness,
             updatedAtMs = System.currentTimeMillis()
         )
         db.upsertAccountLocal(updatedAcc)
@@ -1320,6 +1336,7 @@ class MonziRepository(
         if (payAmt <= 0.0) return@withContext ApiResult.Error("Amount must be greater than zero")
 
         val paymentTxId = UUID.randomUUID().toString()
+        val cardCreditTxId = if (sourceAccount != null) UUID.randomUUID().toString() else null
         val dateIso = BankSmsParser.toUtcIso(paymentDateMs)
         val fpInput = "CCPAY_${card.id}_${paymentDateMs}_${payAmt}_${UUID.randomUUID()}"
         val fp = MessageDigest.getInstance("SHA-256")
@@ -1342,6 +1359,7 @@ class MonziRepository(
             paymentMode = "NETBANKING",
             isSelfTransfer = true,
             isExcludedFromTotals = true,
+            linkedTransactionId = cardCreditTxId,
             transactionSource = LocalFinanceDbHelper.SOURCE_MANUAL,
             transactionStatus = "COMPLETED",
             transactionDateIso = dateIso,
@@ -1355,13 +1373,13 @@ class MonziRepository(
 
         // When paid from a bank account, also record the matching CREDIT leg on the credit card ledger
         // so ReconciliationEngine keeps card debt accurate across full recalculations.
-        if (sourceAccount != null) {
+        if (sourceAccount != null && cardCreditTxId != null) {
             val cardLegFpInput = "CCPAY_CARD_${card.id}_${paymentDateMs}_${payAmt}_${UUID.randomUUID()}"
             val cardLegFp = MessageDigest.getInstance("SHA-256")
                 .digest(cardLegFpInput.toByteArray(StandardCharsets.UTF_8))
                 .joinToString("") { "%02x".format(it) }
             val cardCreditTxn = TransactionEntity(
-                localId = UUID.randomUUID().toString(),
+                localId = cardCreditTxId,
                 userId = userId,
                 accountId = card.id,
                 categoryId = null,
