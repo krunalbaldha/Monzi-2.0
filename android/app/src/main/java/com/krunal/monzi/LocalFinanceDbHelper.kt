@@ -324,14 +324,33 @@ class LocalFinanceDbHelper private constructor(context: Context) {
             .filter { it.entityType == "ACCOUNT" && it.operation == "DELETE" }
             .map { it.entityId }
             .toSet()
+        val pendingLocal = getPendingSyncAccounts()
         val db = writableDatabase
         db.beginTransaction()
         try {
             db.delete(TABLE_LOCAL_ACCOUNTS, "pending_sync = 0", null)
             for (acc in accounts) {
-                if (!pendingDeletedIds.contains(acc.id)) {
-                    insertAccountInternal(db, acc)
+                if (pendingDeletedIds.contains(acc.id)) continue
+                val cloudLast4 = acc.accountNumberMask.replace(Regex("[^A-Za-z0-9]"), "").takeLast(4)
+                val matchingLocal = pendingLocal.firstOrNull { loc ->
+                    val locLast4 = loc.accountNumberMask.replace(Regex("[^A-Za-z0-9]"), "").takeLast(4)
+                    loc.bankName.equals(acc.bankName, ignoreCase = true) && (
+                        loc.accountNumberMask.equals(acc.accountNumberMask, ignoreCase = true) ||
+                            (cloudLast4.length == 4 && cloudLast4 != "0000" && locLast4.equals(cloudLast4, ignoreCase = true))
+                        )
                 }
+                if (matchingLocal != null && matchingLocal.id != acc.id) {
+                    db.delete(TABLE_LOCAL_ACCOUNTS, "id = ?", arrayOf(matchingLocal.id))
+                    db.execSQL("UPDATE $TABLE_LOCAL_TRANSACTIONS SET account_id = ? WHERE account_id = ?", arrayOf<Any>(acc.id, matchingLocal.id))
+                    db.execSQL("UPDATE account_balance_snapshots SET account_id = ? WHERE account_id = ?", arrayOf<Any>(acc.id, matchingLocal.id))
+                    db.execSQL("UPDATE account_balance_adjustments SET account_id = ? WHERE account_id = ?", arrayOf<Any>(acc.id, matchingLocal.id))
+                    db.execSQL("UPDATE credit_card_statements SET account_id = ? WHERE account_id = ?", arrayOf<Any>(acc.id, matchingLocal.id))
+                    db.execSQL("UPDATE credit_card_payments SET card_account_id = ? WHERE card_account_id = ?", arrayOf<Any>(acc.id, matchingLocal.id))
+                    db.execSQL("UPDATE credit_card_payments SET source_account_id = ? WHERE source_account_id = ?", arrayOf<Any>(acc.id, matchingLocal.id))
+                    db.execSQL("UPDATE transfers SET source_account_id = ? WHERE source_account_id = ?", arrayOf<Any>(acc.id, matchingLocal.id))
+                    db.execSQL("UPDATE transfers SET destination_account_id = ? WHERE destination_account_id = ?", arrayOf<Any>(acc.id, matchingLocal.id))
+                }
+                insertAccountInternal(db, acc)
             }
             db.setTransactionSuccessful()
         } finally {
@@ -602,6 +621,14 @@ class LocalFinanceDbHelper private constructor(context: Context) {
         rawBody: String = ""
     ): TransactionEntity? {
         val db = writableDatabase
+
+        val legacyFp = BankSmsParser.computeLegacyHourFingerprint(parsed)
+        db.query(
+            "SELECT local_id FROM $TABLE_LOCAL_TRANSACTIONS WHERE sms_fingerprint IN (?, ?) AND deleted = 0 LIMIT 1",
+            arrayOf<Any>(smsFingerprint, legacyFp)
+        ).use { c ->
+            if (c.moveToFirst()) return null
+        }
 
         if (!parsed.referenceId.isNullOrBlank() && parsed.referenceId.trim().length >= 6) {
             db.query(

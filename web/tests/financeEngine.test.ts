@@ -868,3 +868,38 @@ test('Audit S20 & Overdraft Net Worth: Late out-of-order historical SMS recalcul
   assert.equal(report.summary.total_liabilities, 2000);
   assert.equal(report.summary.net_worth, -2000);
 });
+
+test('Audit S21 (SMS Inflation Fix): Balances, Credit Limits, Refs, and LPA/Promo offers never inflate amounts to Lakhs', () => {
+  const s1 = inspectBankSms('500.00 debited from A/c XX1234 on 01-12-26 to Zomato. Avl Bal Rs. 2,50,000.00', 'HDFCBK');
+  assert.equal(s1.status, 'VALID');
+  assert.equal(s1.parsed?.amount, 500);
+  assert.equal(s1.parsed?.parsed_available_balance, 250000);
+
+  const s2 = inspectBankSms('Dear Customer, Txn of 1,200 done on Credit Card XX8821 at Amazon. Avl Lmt Rs. 4,50,000.00', 'HDFCBK');
+  assert.equal(s2.status, 'VALID');
+  assert.equal(s2.parsed?.amount, 1200);
+  assert.equal(s2.parsed?.parsed_available_balance, 450000);
+
+  const s3 = inspectBankSms('A/c XX1234 has Avl Bal Rs. 3,40,000.00 after payment of 450.00 debited via UPI', 'SBIINB');
+  assert.equal(s3.status, 'VALID');
+  assert.equal(s3.parsed?.amount, 450);
+  assert.equal(s3.parsed?.parsed_available_balance, 340000);
+
+  const s4 = inspectBankSms('A/c XX1234 debited via Ref 412345678901 for 500 paid to Swiggy. Avl Bal INR 1,20,000', 'ICICIB');
+  assert.equal(s4.status, 'VALID');
+  assert.equal(s4.parsed?.amount, 500);
+  assert.equal(s4.parsed?.parsed_available_balance, 120000);
+
+  const s5 = inspectBankSms('Alert: A/c 50100123 credited by INR 500 on 01-12-26', 'AXISBK');
+  assert.equal(s5.status, 'VALID');
+  assert.equal(s5.parsed?.amount, 500);
+
+  const promoLpa = inspectBankSms('Congrats! Salary package 12 LPA eligible for Personal Loan up to Rs. 5,00,000 credited in 5 mins', 'LOANBK');
+  assert.equal(promoLpa.status, 'IGNORED');
+
+  const limitInc = inspectBankSms('Your HDFC Credit Card limit has been increased to Rs. 5,00,000 and spent Rs 0', 'HDFCBK');
+  assert.equal(limitInc.status, 'IGNORED');
+
+  const mandateCap = inspectBankSms('UPI Mandate for max limit up to Rs. 1,00,000 approved for Netflix', 'HDFCBK');
+  assert.equal(mandateCap.status, 'IGNORED');
+});

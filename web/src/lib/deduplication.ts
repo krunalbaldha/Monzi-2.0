@@ -51,3 +51,27 @@ export function generateSmsFingerprint(params: {
 
   return crypto.createHash('sha256').update(payload).digest('hex');
 }
+
+/**
+ * Legacy hour-bucket SHA-256 fingerprint (used prior to Audit 007).
+ * Allows duplicate checks to match existing historical DB rows during re-scans without blocking rapid new purchases.
+ */
+export function generateLegacyHourFingerprint(params: {
+  transaction_date: string;
+  amount: number;
+  direction: string;
+  account_mask: string;
+  merchant?: string;
+}): string {
+  const parsedDate = new Date(params.transaction_date);
+  const dateObj = isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
+  const dateHour = dateObj.toISOString().slice(0, 13);
+  const normAmount = Number(params.amount).toFixed(2);
+  const normDir = params.direction.trim().toUpperCase();
+  const normMask = (params.account_mask || 'xx0000').trim().toLowerCase();
+  const normMerchant = (params.merchant || '').trim().toLowerCase().replace(/\s+/g, '').slice(0, 12);
+  return crypto
+    .createHash('sha256')
+    .update(`${dateHour}|${normAmount}|${normDir}|${normMask}|${normMerchant}`)
+    .digest('hex');
+}

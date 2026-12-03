@@ -4,7 +4,10 @@ import {
   getAuthenticatedUser,
   createBearerSupabaseClient,
 } from '@/lib/supabase/server';
-import { generateSmsFingerprint } from '@/lib/deduplication';
+import {
+  generateLegacyHourFingerprint,
+  generateSmsFingerprint,
+} from '@/lib/deduplication';
 import { inspectBankSms, classifyMerchant } from '@/lib/parser';
 import { round2 } from '@/lib/financeEngine';
 import {
@@ -331,6 +334,13 @@ export async function POST(req: NextRequest) {
           reference_id: referenceId,
           merchant,
         });
+      const legacyFingerprint = generateLegacyHourFingerprint({
+        transaction_date: txDateIso,
+        amount: normAmount,
+        direction,
+        account_mask: resolvedAccountMask,
+        merchant,
+      });
 
       const isCcPayment =
         txTypeOverride === 'CC_BILL_PAYMENT' ||
@@ -391,9 +401,15 @@ export async function POST(req: NextRequest) {
         item.raw_body
       );
 
+      const toLegacyEnum = (t: TransactionType): TransactionType => {
+        if (t === 'CASHBACK') return 'INCOME';
+        if (t === 'LOAN_DISBURSAL' || t === 'LOAN_REPAYMENT' || t === 'UNMATCHED_REFUND') return 'OTHER';
+        return t;
+      };
+
       // Device sync RPC path (when SUPABASE_SERVICE_ROLE_KEY is absent)
       if (useDeviceRpc && deviceSyncToken) {
-        const rpcPayload: Record<string, unknown> = {
+        const baseRpcPayload: Record<string, unknown> = {
           p_sync_token: deviceSyncToken,
           p_device_id: body.device_id || 'android-device',
           p_sender: item.sender || resolvedBankName,
@@ -411,12 +427,25 @@ export async function POST(req: NextRequest) {
           p_is_excluded_from_totals: isExcluded,
           p_transaction_date: txDateIso,
           p_category_id: categoryId,
-          p_target_card_mask: targetCardMask || null,
         };
-        const { data: rpcRes, error: ingestRpcErr } = await supabase.rpc(
+        const rpcPayloadWith007 = targetCardMask
+          ? { ...baseRpcPayload, p_target_card_mask: targetCardMask }
+          : baseRpcPayload;
+
+        let { data: rpcRes, error: ingestRpcErr } = await supabase.rpc(
           'device_sync_ingest_transaction',
-          rpcPayload
+          rpcPayloadWith007
         );
+
+        // Graceful fallback if remote Supabase is still on pre-007 schema
+        if (ingestRpcErr && (ingestRpcErr.code === 'PGRST202' || ingestRpcErr.code === '22P02' || /p_target_card_mask|invalid input value for enum/i.test(ingestRpcErr.message || ''))) {
+          const fallbackRes = await supabase.rpc('device_sync_ingest_transaction', {
+            ...baseRpcPayload,
+            p_transaction_type: toLegacyEnum(txnType),
+          });
+          rpcRes = fallbackRes.data;
+          ingestRpcErr = fallbackRes.error;
+        }
 
         if (ingestRpcErr) {
           failedCount++;
@@ -435,12 +464,14 @@ export async function POST(req: NextRequest) {
         continue;
       }
 
-      // 1. Duplicate check by fingerprint scoped to user_id
+      // 1. Duplicate check by primary or legacy hour fingerprint scoped to user_id
+      const fpCandidates = fingerprint === legacyFingerprint ? [fingerprint] : [fingerprint, legacyFingerprint];
       const { data: existingByFp, error: fpErr } = await supabase
         .from('transactions')
         .select('id')
         .eq('user_id', userId)
-        .eq('sms_fingerprint', fingerprint)
+        .in('sms_fingerprint', fpCandidates)
+        .limit(1)
         .maybeSingle();
 
       if (fpErr && fpErr.code === '42703') {
@@ -525,56 +556,80 @@ export async function POST(req: NextRequest) {
             ? normAmount
             : -normAmount;
 
-        const { data: newAccount } = await supabase
+        const baseAccountInsert = {
+          user_id: userId,
+          bank_name: resolvedBankName,
+          account_number_mask: cleanMaskUpper,
+          account_type: inferredAccType,
+          initial_balance: 0,
+          opening_balance: 0,
+          current_balance: initBalance,
+          balance_source:
+            inferredAccType !== 'CREDIT_CARD' && parsedBalance !== undefined && parsedBalance !== null
+              ? 'BANK_REPORTED'
+              : 'CALCULATED',
+          account_status: isPlaceholderMask ? 'NEEDS_ACCOUNT_MAPPING' : 'ACTIVE',
+          last_synced_at: txDateIso,
+        };
+
+        let { data: newAccount, error: accInsErr } = await supabase
           .from('accounts')
           .insert({
-            user_id: userId,
-            bank_name: resolvedBankName,
-            account_number_mask: cleanMaskUpper,
-            account_type: inferredAccType,
-            initial_balance: 0,
-            opening_balance: 0,
-            current_balance: initBalance,
-            balance_source:
-              inferredAccType !== 'CREDIT_CARD' && parsedBalance !== undefined && parsedBalance !== null
-                ? 'BANK_REPORTED'
-                : 'CALCULATED',
-            account_status: isPlaceholderMask ? 'NEEDS_ACCOUNT_MAPPING' : 'ACTIVE',
+            ...baseAccountInsert,
             mapping_status: isPlaceholderMask ? 'NEEDS_ACCOUNT_MAPPING' : 'MAPPED',
-            last_synced_at: txDateIso,
           })
           .select('id')
           .single();
+
+        if (accInsErr && (accInsErr.code === '42703' || accInsErr.code === 'PGRST204')) {
+          const fallbackAcc = await supabase
+            .from('accounts')
+            .insert(baseAccountInsert)
+            .select('id')
+            .single();
+          newAccount = fallbackAcc.data;
+        }
 
         if (newAccount) {
           accountId = newAccount.id;
         }
       }
 
-      // 3. Insert transaction scoped to user_id
-      const { data: insertedTx, error: insertError } = await supabase
+      // 3. Insert transaction scoped to user_id (with pre-007 enum fallback)
+      const baseTxInsert = {
+        user_id: userId,
+        account_id: accountId,
+        category_id: categoryId,
+        amount: normAmount,
+        direction,
+        transaction_type: txnType,
+        merchant: merchant || 'Bank Transaction',
+        payment_mode: paymentMode || 'UPI',
+        reference_id: referenceId || null,
+        sms_fingerprint: fingerprint,
+        parsed_available_balance: parsedBalance ?? null,
+        is_self_transfer: isSelfTransfer || isCcPayment,
+        is_refund: isRefund,
+        is_excluded_from_totals: isExcluded,
+        transaction_source: item.transaction_source || 'INCOMING_SMS',
+        transaction_status: item.transaction_status || 'COMPLETED',
+        transaction_date: txDateIso,
+      };
+      let { data: insertedTx, error: insertError } = await supabase
         .from('transactions')
-        .insert({
-          user_id: userId,
-          account_id: accountId,
-          category_id: categoryId,
-          amount: normAmount,
-          direction,
-          transaction_type: txnType,
-          merchant: merchant || 'Bank Transaction',
-          payment_mode: paymentMode || 'UPI',
-          reference_id: referenceId || null,
-          sms_fingerprint: fingerprint,
-          parsed_available_balance: parsedBalance ?? null,
-          is_self_transfer: isSelfTransfer || isCcPayment,
-          is_refund: isRefund,
-          is_excluded_from_totals: isExcluded,
-          transaction_source: item.transaction_source || 'INCOMING_SMS',
-          transaction_status: item.transaction_status || 'COMPLETED',
-          transaction_date: txDateIso,
-        })
+        .insert(baseTxInsert)
         .select('*')
         .single();
+
+      if (insertError && insertError.code === '22P02') {
+        const retryTx = await supabase
+          .from('transactions')
+          .insert({ ...baseTxInsert, transaction_type: toLegacyEnum(txnType) })
+          .select('*')
+          .single();
+        insertedTx = retryTx.data;
+        insertError = retryTx.error;
+      }
 
       if (insertError) {
         if (insertError.code === '23505') {

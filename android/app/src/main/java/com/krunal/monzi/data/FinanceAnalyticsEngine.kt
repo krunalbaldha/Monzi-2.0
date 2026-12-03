@@ -478,8 +478,19 @@ object FinanceAnalyticsEngine {
             .mapValues { it.value.unmatchedAmount }
     }
 
+    private fun resolveEffectiveTransactionType(tx: TransactionEntity): String {
+        if (tx.transactionType != "OTHER") return tx.transactionType
+        val cat = tx.categoryName?.trim().orEmpty()
+        return when {
+            tx.direction == "DEBIT" && cat.equals("Investments", ignoreCase = true) -> "INVESTMENT"
+            tx.direction == "DEBIT" && cat.equals("Loans & EMI", ignoreCase = true) -> "LOAN_REPAYMENT"
+            tx.direction == "CREDIT" && cat.equals("Loan Disbursement", ignoreCase = true) -> "LOAN_DISBURSAL"
+            else -> tx.transactionType
+        }
+    }
+
     private fun isNonConsumptionFlow(tx: TransactionEntity): Boolean {
-        return tx.transactionType in listOf(
+        return resolveEffectiveTransactionType(tx) in listOf(
             "LOAN_DISBURSAL",
             "LOAN_REPAYMENT",
             "INVESTMENT",
@@ -701,7 +712,7 @@ object FinanceAnalyticsEngine {
 
             if (transferPairs.containsKey(tx.localId) || tx.isSelfTransfer || tx.transactionType == "TRANSFER") continue
 
-            when (tx.transactionType) {
+            when (resolveEffectiveTransactionType(tx)) {
                 "INVESTMENT" -> {
                     if (monthKey == currentMonthKey) investmentsTotal = MoneyMath.add(investmentsTotal, tx.amount)
                     continue
@@ -863,7 +874,9 @@ object FinanceAnalyticsEngine {
         transactions: List<TransactionEntity>,
         customStartMs: Long? = null,
         customEndMs: Long? = null,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        snapshots: List<AccountBalanceSnapshotEntity> = emptyList(),
+        adjustments: List<AccountBalanceAdjustmentEntity> = emptyList()
     ): PeriodAnalytics {
         val cal = Calendar.getInstance(istZone, Locale.US).apply { timeInMillis = nowMs }
         val curY = cal.get(Calendar.YEAR)
@@ -1064,7 +1077,7 @@ object FinanceAnalyticsEngine {
         val accountIdToBank = accounts.associate { it.id to it.bankName }
 
         for (acc in accounts) {
-            val rec = ReconciliationEngine.reconcileAccountLedger(acc, sortedValid, emptyList(), emptyList())
+            val rec = ReconciliationEngine.reconcileAccountLedger(acc, sortedValid, adjustments, snapshots)
             val prev = bankMap[acc.bankName] ?: BankSummaryItem(acc.bankName, 0, 0.0, 0.0, 0.0, 0)
             bankMap[acc.bankName] = prev.copy(
                 accountCount = prev.accountCount + 1,
@@ -1107,7 +1120,7 @@ object FinanceAnalyticsEngine {
             if (transferPairs.containsKey(tx.localId) || tx.isSelfTransfer || tx.transactionType == "TRANSFER") continue
 
             validCount++
-            when (tx.transactionType) {
+            when (resolveEffectiveTransactionType(tx)) {
                 "INVESTMENT" -> { investments = MoneyMath.add(investments, tx.amount); continue }
                 "LOAN_DISBURSAL" -> { loanCredits = MoneyMath.add(loanCredits, tx.amount); continue }
                 "LOAN_REPAYMENT" -> { loanRepayments = MoneyMath.add(loanRepayments, tx.amount); continue }

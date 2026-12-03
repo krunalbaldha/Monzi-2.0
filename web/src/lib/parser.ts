@@ -290,9 +290,9 @@ export function inspectBankSms(
     return { parsed: null, status: 'IGNORED', reason: 'OTP or verification code filtered out' };
   }
 
-  // 2. Strictly ignore Promotional / Marketing / Pre-approved offers
+  // 2. Strictly ignore Promotional / Marketing / Pre-approved offers / Job CTC ("LPA")
   if (
-    /\b(pre-?approved|apply now|congratulations|click here|limited period offer|discount coupon|avail loan|instant loan|zero processing|credit limit increase|exciting offers|exclusive offer|shop now|win up to|flat \d+% off|refer & earn|claim now|cashback offer|subscribe now|unsubscribe|bit\.ly|tinyurl)\b/i.test(
+    /\b(pre-?approved|apply now|congratulations|congrats|eligible for|up\s*to\s*(?:rs\.?|inr|₹)|upto\s*(?:rs\.?|inr|₹)|click here|limited period offer|discount coupon|avail loan|get loan|loan offer|loan approved|instant loan|zero processing|credit limit increase|(?:credit|card|spend|spending|transaction|txn|daily|monthly|withdrawal)?\s*limit.*?(?:increased|enhanced|revised|upgraded|raised)|(?:increased|enhanced|revised|upgraded|raised).*?\blimit|exciting offers|exclusive offer|credit card offer|shop now|win up to|flat \d+% off|refer & earn|claim now|cashback offer|subscribe now|unsubscribe|salary package|ctc|\d+\s*lpa|sum assured|insurance cover|policy cover|maturity value|guaranteed return|bit\.ly|tinyurl|wa\.me)\b/i.test(
       text
     )
   ) {
@@ -317,9 +317,9 @@ export function inspectBankSms(
     return { parsed: null, status: 'FAILED', reason: 'Failed or declined transaction ignored' };
   }
 
-  // 5. Strictly ignore General Bank Notices (KYC, statement ready, cheque, mandate setup/pause, EMI reminders without debit)
+  // 5. Strictly ignore General Bank Notices (KYC, statement ready, cheque, mandate setup/approval/max limit, EMI reminders without debit)
   if (
-    /\b(update your kyc|re-?kyc|kyc pending|kyc expired|statement is ready|e-?statement|monthly statement|cheque book|cheque issued|cheque bounced|mandate created|mandate paused|mandate revoked|mandate cancelled|autopay registered|e-?mandate.*registered|emi reminder|payment reminder|bill is due|due date|minimum amount due|total amount due|will be debited|to be debited|scheduled to be debited|upcoming emi)\b/i.test(
+    /\b(update your kyc|re-?kyc|kyc pending|kyc expired|statement is ready|e-?statement|monthly statement|cheque book|cheque issued|cheque bounced|mandate created|mandate approved|mandate modified|mandate paused|mandate revoked|mandate cancelled|mandate.*(?:max|up\s*to)|autopay.*(?:registered|approved|created|modified|cancelled|limit|max)|e-?mandate.*(?:registered|approved|modified|cancelled)|emi reminder|payment reminder|bill is due|due date|minimum amount due|total amount due|will be debited|to be debited|scheduled to be debited|upcoming emi|credit score|cibil|dormant)\b/i.test(
       text
     )
   ) {
@@ -376,23 +376,64 @@ export function inspectBankSms(
     direction = 'DEBIT';
   }
 
-  // 7. Extract Amount (must have monetary value)
+  // 7. Context-Aware Amount Extraction: strip balance/limit/due/ref/account clauses first
+  //    so "Avl Bal Rs. 2,50,000" or "Avl Lmt Rs. 4,50,000" or Ref numbers NEVER overwrite transaction amount!
+  const strippedForAmount = text
+    .replace(
+      /(?:(?:avl|avail(?:able)?|clear|closing|current|ledger|net|min(?:imum)?|total|credit|card|max(?:imum)?|mandate|daily|per\s*day|spending)\s+(?:bal(?:ance)?|lmt|limit|due|amt|amount|cap)|bal(?:ance)?|lmt|limit)\s*(?:is|:|=|of)?\s*(?:rs\.?|inr|₹)?\s*[\d,]+(?:\.\d{1,2})?/gi,
+      ' '
+    )
+    .replace(
+      /(?:a\/c|acct|account|ac|card|ref(?:erence)?|utr|rrn|txn\s*id|order\s*id|crn|cust(?:omer)?\s*id)\s*(?:no\.?|ending|xx|x{2,4}|\*{2,4})?\s*[:#]?\s*[a-zA-Z0-9*xX\-]{4,24}/gi,
+      ' '
+    );
+
   let amount: number | null = null;
-  const amountRegexes = [
-    /(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d{1,2})?)/i,
-    /(?:debited by|credited with|credit of|debit of|refund of|transaction of(?:\s*(?:inr|rs\.?|₹))?)\s*([\d,]+(?:\.\d{1,2})?)/i,
-    /([\d,]+(?:\.\d{1,2})?)\s*(?:debited|credited|spent|paid|withdrawn)/i,
-  ];
-  for (const rx of amountRegexes) {
-    const m = text.match(rx);
-    if (m) {
-      const parsed = parseFloat(m[1].replace(/,/g, ''));
-      if (!isNaN(parsed) && parsed > 0) {
-        amount = parsed;
-        break;
+  const isPlausibleAmount = (val: number, rawToken: string, hasCurrencyOrDecimal: boolean): boolean => {
+    if (!Number.isFinite(val) || val <= 0 || val > 50_000_000) return false;
+    // Reject bare 8+ digit integer tokens (e.g. unlabelled ref/account numbers) without decimal or comma
+    const digitsOnly = rawToken.replace(/[^0-9]/g, '');
+    if (!hasCurrencyOrDecimal && !rawToken.includes(',') && !rawToken.includes('.') && digitsOnly.length >= 6) {
+      return false;
+    }
+    return true;
+  };
+
+  // Tier 1: Action-verb preceded amount ("debited for Rs 500", "Txn of 1,200", "payment of 450.00")
+  const verbBoundRegex =
+    /(?:debited(?:\s+(?:by|with|for|of))?|credited(?:\s+(?:by|with|for|of))?|spent(?:\s+(?:of|with|for))?|paid(?:\s+(?:of|for))?|withdrawn(?:\s+(?:of|for))?|deducted(?:\s+(?:by|of|for))?|refund(?:\s+of)?|reversal\s+of|txn\s+of|transaction\s+of|purchase\s+of|payment\s+of|transfer\s+of|credit\s+of|debit\s+of|amt\s*(?:of|is|:)?|amount\s*(?:of|is|:)?)\s*(?:is|:)?\s*(rs\.?|inr|₹)?\s*([\d,]+(?:\.\d{1,2})?)/i;
+  const t1 = strippedForAmount.match(verbBoundRegex);
+  if (t1) {
+    const val = parseFloat(t1[2].replace(/,/g, ''));
+    if (isPlausibleAmount(val, t1[2], Boolean(t1[1]) || t1[2].includes('.'))) {
+      amount = val;
+    }
+  }
+
+  // Tier 2: Currency-prefixed amount in balance/limit-stripped text
+  if (amount === null) {
+    const t2 = strippedForAmount.match(/(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d{1,2})?)/i);
+    if (t2) {
+      const val = parseFloat(t2[1].replace(/,/g, ''));
+      if (isPlausibleAmount(val, t2[1], true)) {
+        amount = val;
       }
     }
   }
+
+  // Tier 3: Amount immediately preceding action verb ("500.00 debited", "500 paid")
+  if (amount === null) {
+    const t3 = strippedForAmount.match(
+      /(?<![-\d])([\d,]+(?:\.\d{1,2})?)\s*(?:has\s+been\s+|is\s+|was\s+)?(?:debited|credited|spent|paid|withdrawn|deducted)/i
+    );
+    if (t3) {
+      const val = parseFloat(t3[1].replace(/,/g, ''));
+      if (isPlausibleAmount(val, t3[1], t3[1].includes('.') || t3[1].includes(','))) {
+        amount = val;
+      }
+    }
+  }
+
   if (amount === null) {
     return { parsed: null, status: 'IGNORED', reason: 'No valid monetary amount found in SMS' };
   }

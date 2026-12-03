@@ -684,6 +684,25 @@ class SupabaseApiClient(
             put("p_currency", record.currency)
         }
 
+        val primaryRes = executeRpcIngest(body)
+        if (primaryRes is ApiResult.Error && primaryRes.code == 400 &&
+            (primaryRes.message.contains("enum", ignoreCase = true) || primaryRes.message.contains("invalid input", ignoreCase = true))
+        ) {
+            val legacyType = when (record.transactionType.uppercase(Locale.US)) {
+                "CASHBACK" -> "INCOME"
+                "LOAN_DISBURSAL", "LOAN_REPAYMENT", "UNMATCHED_REFUND" -> "OTHER"
+                else -> return primaryRes
+            }
+            val fallbackBody = JSONObject(body.toString()).apply {
+                put("p_transaction_type", legacyType)
+                put("p_is_excluded_from_totals", true)
+            }
+            return executeRpcIngest(fallbackBody)
+        }
+        return primaryRes
+    }
+
+    private fun executeRpcIngest(body: JSONObject): ApiResult<String> {
         val req = Request.Builder()
             .url("$baseUrl/rest/v1/rpc/device_sync_ingest_transaction")
             .addHeader("apikey", anonKey)

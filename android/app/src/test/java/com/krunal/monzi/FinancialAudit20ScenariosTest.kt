@@ -342,4 +342,40 @@ class FinancialAudit20ScenariosTest {
         assertEquals(2000.0, stats.totalLiabilities, 0.01)
         assertEquals(-2000.0, stats.netWorth, 0.01)
     }
+
+    @Test
+    fun `Audit S21 - SMS Balances Limits Refs and LPA promos never inflate transaction amount to Lakhs`() {
+        val s1 = BankSmsParser.inspect("HDFCBK", "500.00 debited from A/c XX1234 on 01-12-26 to Zomato. Avl Bal Rs. 2,50,000.00")
+        assertEquals("VALID", s1.status)
+        assertEquals(500.0, s1.parsed!!.amount, 0.01)
+        assertEquals(250000.0, s1.parsed!!.parsedAvailableBalance!!, 0.01)
+
+        val s2 = BankSmsParser.inspect("HDFCBK", "Dear Customer, Txn of 1,200 done on Credit Card XX8821 at Amazon. Avl Lmt Rs. 4,50,000.00")
+        assertEquals("VALID", s2.status)
+        assertEquals(1200.0, s2.parsed!!.amount, 0.01)
+        assertEquals(450000.0, s2.parsed!!.parsedAvailableBalance!!, 0.01)
+
+        val s3 = BankSmsParser.inspect("SBIINB", "A/c XX1234 has Avl Bal Rs. 3,40,000.00 after payment of 450.00 debited via UPI")
+        assertEquals("VALID", s3.status)
+        assertEquals(450.0, s3.parsed!!.amount, 0.01)
+        assertEquals(340000.0, s3.parsed!!.parsedAvailableBalance!!, 0.01)
+
+        val s4 = BankSmsParser.inspect("ICICIB", "A/c XX1234 debited via Ref 412345678901 for 500 paid to Swiggy. Avl Bal INR 1,20,000")
+        assertEquals("VALID", s4.status)
+        assertEquals(500.0, s4.parsed!!.amount, 0.01)
+        assertEquals(120000.0, s4.parsed!!.parsedAvailableBalance!!, 0.01)
+
+        val s5 = BankSmsParser.inspect("AXISBK", "Alert: A/c 50100123 credited by INR 500 on 01-12-26")
+        assertEquals("VALID", s5.status)
+        assertEquals(500.0, s5.parsed!!.amount, 0.01)
+
+        val promoLpa = BankSmsParser.inspect("LOANBK", "Congrats! Salary package 12 LPA eligible for Personal Loan up to Rs. 5,00,000 credited in 5 mins")
+        assertEquals("IGNORED", promoLpa.status)
+
+        val limitInc = BankSmsParser.inspect("HDFCBK", "Your HDFC Credit Card limit has been increased to Rs. 5,00,000 and spent Rs 0")
+        assertEquals("IGNORED", limitInc.status)
+
+        val mandateCap = BankSmsParser.inspect("HDFCBK", "UPI Mandate for max limit up to Rs. 1,00,000 approved for Netflix")
+        assertEquals("IGNORED", mandateCap.status)
+    }
 }

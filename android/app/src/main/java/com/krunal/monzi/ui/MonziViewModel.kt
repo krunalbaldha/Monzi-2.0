@@ -182,13 +182,15 @@ class MonziViewModel(application: Application) : AndroidViewModel(application) {
                 monthKey = curState.selectedBudgetMonth,
                 userId = repo.sessionMgr.getUserId()
             )
-            val dash = FinanceAnalyticsEngine.computeDashboardStats(accounts, transactions)
+            val dash = FinanceAnalyticsEngine.computeDashboardStats(accounts, transactions, System.currentTimeMillis(), snapshots, adjustments)
             val periodStats = FinanceAnalyticsEngine.computePeriodAnalytics(
                 period = curState.selectedPeriod,
                 accounts = accounts,
                 transactions = transactions,
                 customStartMs = curState.customStartMs,
-                customEndMs = curState.customEndMs
+                customEndMs = curState.customEndMs,
+                snapshots = snapshots,
+                adjustments = adjustments
             )
 
             _uiState.value = curState.copy(

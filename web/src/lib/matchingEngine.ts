@@ -114,17 +114,32 @@ export function isCcBillPaymentTransaction(tx: Transaction): boolean {
 
 export function isLoanDisbursalTransaction(tx: Transaction): boolean {
   if (isIgnoredTransaction(tx)) return false;
-  return tx.transaction_type === 'LOAN_DISBURSAL';
+  return (
+    tx.transaction_type === 'LOAN_DISBURSAL' ||
+    (tx.transaction_type === 'OTHER' &&
+      tx.direction === 'CREDIT' &&
+      (tx.categories?.name || '').toLowerCase() === 'loan disbursement')
+  );
 }
 
 export function isLoanRepaymentTransaction(tx: Transaction): boolean {
   if (isIgnoredTransaction(tx)) return false;
-  return tx.transaction_type === 'LOAN_REPAYMENT';
+  return (
+    tx.transaction_type === 'LOAN_REPAYMENT' ||
+    (tx.transaction_type === 'OTHER' &&
+      tx.direction === 'DEBIT' &&
+      (tx.categories?.name || '').toLowerCase() === 'loans & emi')
+  );
 }
 
 export function isInvestmentTransaction(tx: Transaction): boolean {
   if (isIgnoredTransaction(tx)) return false;
-  return tx.transaction_type === 'INVESTMENT';
+  return (
+    tx.transaction_type === 'INVESTMENT' ||
+    (tx.transaction_type === 'OTHER' &&
+      tx.direction === 'DEBIT' &&
+      (tx.categories?.name || '').toLowerCase() === 'investments')
+  );
 }
 
 export function isCashMovementTransaction(tx: Transaction): boolean {

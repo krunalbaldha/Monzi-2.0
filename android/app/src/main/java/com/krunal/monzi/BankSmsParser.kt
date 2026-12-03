@@ -80,7 +80,7 @@ object BankSmsParser {
     )
 
     private val PROMO_PATTERN = Pattern.compile(
-        "\\b(pre-?approved|apply now|congratulations|click here|limited period offer|discount coupon|avail loan|instant loan|zero processing|credit limit increase|exciting offers|exclusive offer|shop now|win up to|flat \\d+% off|refer & earn|claim now|cashback offer|subscribe now|unsubscribe|bit\\.ly|tinyurl)\\b",
+        "\\b(pre-?approved|apply now|congratulations|congrats|eligible for|up\\s*to\\s*(?:rs\\.?|inr|₹)|upto\\s*(?:rs\\.?|inr|₹)|click here|limited period offer|discount coupon|avail loan|get loan|loan offer|loan approved|instant loan|zero processing|credit limit increase|(?:credit|card|spend|spending|transaction|txn|daily|monthly|withdrawal)?\\s*limit.*?(?:increased|enhanced|revised|upgraded|raised)|(?:increased|enhanced|revised|upgraded|raised).*?\\blimit|exciting offers|exclusive offer|credit card offer|shop now|win up to|flat \\d+% off|refer & earn|claim now|cashback offer|subscribe now|unsubscribe|salary package|ctc|\\d+\\s*lpa|sum assured|insurance cover|policy cover|maturity value|guaranteed return|bit\\.ly|tinyurl|wa\\.me)\\b",
         Pattern.CASE_INSENSITIVE
     )
 
@@ -100,7 +100,7 @@ object BankSmsParser {
     )
 
     private val GENERAL_NOTICE_PATTERN = Pattern.compile(
-        "\\b(update your kyc|re-?kyc|kyc pending|kyc expired|cheque book|cheque issued|cheque bounced|mandate created|mandate paused|mandate revoked|mandate cancelled|autopay registered|e-?mandate.*registered|emi reminder|payment reminder|will be debited|to be debited|scheduled to be debited|upcoming emi)\\b",
+        "\\b(update your kyc|re-?kyc|kyc pending|kyc expired|cheque book|cheque issued|cheque bounced|mandate created|mandate approved|mandate modified|mandate paused|mandate revoked|mandate cancelled|mandate.*(?:max|up\\s*to)|autopay.*(?:registered|approved|created|modified|cancelled|limit|max)|e-?mandate.*(?:registered|approved|modified|cancelled)|emi reminder|payment reminder|will be debited|to be debited|scheduled to be debited|upcoming emi|credit score|cibil|dormant)\\b",
         Pattern.CASE_INSENSITIVE
     )
 
@@ -503,28 +503,83 @@ object BankSmsParser {
             else -> "CREDIT"
         }
 
-        // 3. Extract Amount (reject malformed negative amounts like "Rs. -500")
+        // 3. Context-Aware Amount Extraction: strip balance/limit/due/ref/account clauses first
+        //    so "Avl Bal Rs. 2,50,000" or "Avl Lmt Rs. 4,50,000" or Ref numbers never become the tx amount.
         if (Pattern.compile("(?:rs\\.?|inr|₹)\\s*-\\s*\\d+", Pattern.CASE_INSENSITIVE).matcher(cleanBody).find()) {
             return SmsInspectionResult(null, "IGNORED", "Negative or invalid currency amount ignored", parsedStatement)
         }
+        val strippedForAmount = cleanBody
+            .replace(
+                Regex(
+                    "(?:(?:avl|avail(?:able)?|clear|closing|current|ledger|net|min(?:imum)?|total|credit|card|max(?:imum)?|mandate|daily|per\\s*day|spending)\\s+(?:bal(?:ance)?|lmt|limit|due|amt|amount|cap)|bal(?:ance)?|lmt|limit)\\s*(?:is|:|=|of)?\\s*(?:rs\\.?|inr|₹)?\\s*[\\d,]+(?:\\.\\d{1,2})?",
+                    RegexOption.IGNORE_CASE
+                ),
+                " "
+            )
+            .replace(
+                Regex(
+                    "(?:a/c|acct|account|ac|card|ref(?:erence)?|utr|rrn|txn\\s*id|order\\s*id|crn|cust(?:omer)?\\s*id)\\s*(?:no\\.?|ending|xx|x{2,4}|\\*{2,4})?\\s*[:#]?\\s*[a-zA-Z0-9*xX\\-]{4,24}",
+                    RegexOption.IGNORE_CASE
+                ),
+                " "
+            )
+
+        fun isPlausibleAmt(v: Double, rawToken: String, hasCurrencyOrDecimal: Boolean): Boolean {
+            if (!v.isFinite() || v <= 0.0 || v > 50_000_000.0) return false
+            val digitsOnly = rawToken.replace(Regex("[^0-9]"), "")
+            if (!hasCurrencyOrDecimal && !rawToken.contains(",") && !rawToken.contains(".") && digitsOnly.length >= 6) {
+                return false
+            }
+            return true
+        }
+
         var amount: Double? = null
         var explicitCurrencyFound = false
-        val amountRegexes = listOf(
-            "(?:rs\\.?|inr|₹)\\s*([\\d,]+(?:\\.\\d{1,2})?)",
-            "(?:debited by|credited with|credit of|debit of|refund of|transaction of(?:\\s*(?:inr|rs\\.?|₹))?)\\s*([\\d,]+(?:\\.\\d{1,2})?)",
-            "(?<![-\\d])([\\d,]+(?:\\.\\d{1,2})?)\\s*(?:debited|credited|spent|paid|withdrawn)"
-        )
-        for ((idx, rx) in amountRegexes.withIndex()) {
-            val m = Pattern.compile(rx, Pattern.CASE_INSENSITIVE).matcher(cleanBody)
-            if (m.find()) {
-                val parsedAmt = m.group(1)?.replace(",", "")?.toDoubleOrNull()
-                if (parsedAmt != null && parsedAmt > 0) {
+
+        // Tier 1: Verb-preceded amount
+        val tier1Matcher = Pattern.compile(
+            "(?:debited(?:\\s+(?:by|with|for|of))?|credited(?:\\s+(?:by|with|for|of))?|spent(?:\\s+(?:of|with|for))?|paid(?:\\s+(?:of|for))?|withdrawn(?:\\s+(?:of|for))?|deducted(?:\\s+(?:by|of|for))?|refund(?:\\s+of)?|reversal\\s+of|txn\\s+of|transaction\\s+of|purchase\\s+of|payment\\s+of|transfer\\s+of|credit\\s+of|debit\\s+of|amt\\s*(?:of|is|:)?|amount\\s*(?:of|is|:)?)\\s*(?:is|:)?\\s*(rs\\.?|inr|₹)?\\s*([\\d,]+(?:\\.\\d{1,2})?)",
+            Pattern.CASE_INSENSITIVE
+        ).matcher(strippedForAmount)
+        if (tier1Matcher.find()) {
+            val rawTok = tier1Matcher.group(2).orEmpty()
+            val parsedAmt = rawTok.replace(",", "").toDoubleOrNull()
+            val hasCur = !tier1Matcher.group(1).isNullOrBlank()
+            if (parsedAmt != null && isPlausibleAmt(parsedAmt, rawTok, hasCur || rawTok.contains("."))) {
+                amount = MoneyMath.round2(parsedAmt)
+                explicitCurrencyFound = hasCur
+            }
+        }
+
+        // Tier 2: Currency-prefixed amount on stripped body
+        if (amount == null) {
+            val tier2Matcher = Pattern.compile("(?:rs\\.?|inr|₹)\\s*([\\d,]+(?:\\.\\d{1,2})?)", Pattern.CASE_INSENSITIVE)
+                .matcher(strippedForAmount)
+            if (tier2Matcher.find()) {
+                val rawTok = tier2Matcher.group(1).orEmpty()
+                val parsedAmt = rawTok.replace(",", "").toDoubleOrNull()
+                if (parsedAmt != null && isPlausibleAmt(parsedAmt, rawTok, true)) {
                     amount = MoneyMath.round2(parsedAmt)
-                    explicitCurrencyFound = (idx == 0)
-                    break
+                    explicitCurrencyFound = true
                 }
             }
         }
+
+        // Tier 3: Amount immediately preceding action verb
+        if (amount == null) {
+            val tier3Matcher = Pattern.compile(
+                "(?<![-\\d])([\\d,]+(?:\\.\\d{1,2})?)\\s*(?:has\\s+been\\s+|is\\s+|was\\s+)?(?:debited|credited|spent|paid|withdrawn|deducted)",
+                Pattern.CASE_INSENSITIVE
+            ).matcher(strippedForAmount)
+            if (tier3Matcher.find()) {
+                val rawTok = tier3Matcher.group(1).orEmpty()
+                val parsedAmt = rawTok.replace(",", "").toDoubleOrNull()
+                if (parsedAmt != null && isPlausibleAmt(parsedAmt, rawTok, rawTok.contains(".") || rawTok.contains(","))) {
+                    amount = MoneyMath.round2(parsedAmt)
+                }
+            }
+        }
+
         if (amount == null || amount <= 0) {
             return SmsInspectionResult(null, "IGNORED", "No valid monetary amount found in SMS", parsedStatement)
         }
@@ -780,6 +835,19 @@ object BankSmsParser {
 
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(payload.toByteArray(StandardCharsets.UTF_8))
+        return digest.joinToString("") { byte -> "%02x".format(byte) }
+    }
+
+    fun computeLegacyHourFingerprint(parsed: ParsedSms): String {
+        val normAmount = String.format(Locale.US, "%.2f", parsed.amount)
+        val normDir = parsed.direction.trim().uppercase(Locale.US)
+        val normMask = parsed.accountMask.ifBlank { "xx0000" }.trim().lowercase(Locale.US)
+        val ms = if (parsed.transactionDateMs > 0L) parsed.transactionDateMs else parsed.timestamp
+        val dateIso = parsed.transactionDateIso.ifBlank { toUtcIso(ms) }
+        val dateHour = if (dateIso.length >= 13) dateIso.substring(0, 13) else dateIso
+        val normMerchant = (parsed.merchant ?: "").trim().lowercase(Locale.US).replace(Regex("\\s+"), "").take(12)
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("$dateHour|$normAmount|$normDir|$normMask|$normMerchant".toByteArray(StandardCharsets.UTF_8))
         return digest.joinToString("") { byte -> "%02x".format(byte) }
     }
 }
